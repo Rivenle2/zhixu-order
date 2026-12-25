@@ -1,0 +1,189 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "zhixu-order",
+  "name": "知序 · Zhixu Order",
+  "version": "1.4.26",
+  "icon": "assets/icon.png",
+  "description": "在 Orca 侧栏集中查看会话、等待回复、截止日期和灵感。",
+  "author": {
+    "name": "Rivenle"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "zhixu-main",
+        "title": "知序",
+        "icon": {
+          "path": "M5.5 1H18.5Q23 1 23 5.5V7.5Q23 12 18.5 12H5.5Q1 12 1 7.5V5.5Q1 1 5.5 1ZM12 2C11.2 4.9 10.3 5.8 6.7 6.5C10.3 7.2 11.2 8.1 12 11C12.8 8.1 13.7 7.2 17.3 6.5C13.7 5.8 12.8 4.9 12 2ZM3 14H21Q20.2 17 17 17H7Q3.8 17 3 14ZM5.5 19H18.5Q17.7 22 14.5 22H9.5Q6.3 22 5.5 19Z",
+          "viewBox": "0 0 24 24",
+          "mode": "fill"
+        },
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "zhixu.openPanel",
+        "title": "知序：打开右侧边栏"
+      },
+      {
+        "id": "zhixu.openSchedule",
+        "title": "知序：查看今日日程与待确认会议"
+      },
+      {
+        "id": "zhixu.refresh",
+        "title": "知序：立即刷新全局状态"
+      },
+      {
+        "id": "zhixu.currentReturn",
+        "title": "知序：切回当前 HTML 对应的会话"
+      },
+      {
+        "id": "zhixu.currentContext",
+        "title": "知序：查看当前会话上下文与压缩"
+      },
+      {
+        "id": "zhixu.currentSettle",
+        "title": "知序：完结当前会话"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "zhixu.openPanel",
+        "key": "Mod+Shift+O",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "zhixu-summary",
+        "text": "知序",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "知序：点击打开或切换到右侧边栏",
+        "alignment": "left",
+        "command": "zhixu.openPanel"
+      },
+      {
+        "id": "zhixu-zap",
+        "text": "",
+        "icon": "zap",
+        "tone": "warning",
+        "tooltip": "有会话卡住等待审批或答题，点击查看",
+        "alignment": "left",
+        "command": "zhixu.openPanel"
+      },
+      {
+        "id": "zhixu-meeting",
+        "text": "",
+        "icon": "calendar",
+        "tone": "warning",
+        "tooltip": "即将开始的会议，点击查看日程",
+        "alignment": "left",
+        "command": "zhixu.openSchedule"
+      },
+      {
+        "id": "zhixu-current-session",
+        "text": "",
+        "icon": "agent",
+        "tone": "accent",
+        "tooltip": "当前 HTML 对应的会话，点击切回会话标签页",
+        "alignment": "right",
+        "command": "zhixu.currentReturn"
+      },
+      {
+        "id": "zhixu-current-ctx",
+        "text": "",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "查看当前会话上下文用量与压缩选项",
+        "alignment": "right",
+        "command": "zhixu.currentContext"
+      },
+      {
+        "id": "zhixu-current-done",
+        "text": "",
+        "icon": "check",
+        "tone": "neutral",
+        "tooltip": "完结当前会话并关闭标签",
+        "alignment": "right",
+        "command": "zhixu.currentSettle"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "clientWorkspacePrefixes",
+        "type": "string",
+        "default": "",
+        "title": "优先工作区目录名",
+        "description": "逗号分隔的工作区或项目目录名（工作时段优先排前），升级插件后永久保留",
+        "placeholder": "例如：client-a, project-b"
+      },
+      {
+        "key": "toolWorkspaceNames",
+        "type": "string",
+        "default": "tools, scripts, docs",
+        "title": "工具与基础设施目录名",
+        "description": "逗号分隔的个人工具子目录名（归入工具档），升级插件后永久保留"
+      },
+      {
+        "key": "lifeWorkspaceNames",
+        "type": "string",
+        "default": "life, trips, people, gear, games",
+        "title": "个人生活目录名",
+        "description": "逗号分隔的个人生活目录名（下班与节假日优先排前），升级插件后永久保留"
+      }
+    ]
+  },
+  "repository": "https://github.com/Rivenle2/zhixu-order",
+  "homepage": "https://github.com/Rivenle2/zhixu-order"
+}
