@@ -1098,8 +1098,9 @@ function applyBoard(snap){
   const nextTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
   board = snap;
   const prevActive = activeTaskId;
-  if (pendingFocus && (Date.now() - pendingFocus.at >= 3500 || snap.focusedTabNonChat
-      || (snap.focusedSessionId || '') !== pendingFocus.prevFocusedId || snap.focusedSessionId === pendingFocus.id)) {
+  if (pendingFocus && (Date.now() - pendingFocus.at >= 3500 || snap.focusedSessionId === pendingFocus.id
+      || (focusInFlight?.seq !== pendingFocus.seq
+        && (snap.focusedTabNonChat || (snap.focusedSessionId || '') !== pendingFocus.prevFocusedId)))) {
     pendingFocus = null;
   }
   if (pendingFocus) {
@@ -2806,17 +2807,19 @@ async function openWithFeedback(id, request, success){
   if (busyIds.has(id)) return;
   busyIds.add(id);
   openingIds.add(id);
-  ++focusClickSeq;
+  const seq = ++focusClickSeq;
+  clearFocusSelection();
   closePopMenu();
   render();
   try {
     const res = await request();
+    if (seq !== focusClickSeq) return;
     if (res?.ok && !res.tabStillClosed && res.mode !== 'pulled_back_no_focus') {
       if (expandedId === id) expandedId = null;
       toast(success);
     } else toast(openFailure(res));
   } catch {
-    toast('侧栏未收到响应，请重试');
+    if (seq === focusClickSeq) toast('侧栏未收到响应，请重试');
   } finally {
     openingIds.delete(id);
     busyIds.delete(id);
@@ -2844,13 +2847,28 @@ window.doExplicitReopenById = id => {
   if (t) void doExplicitReopen(t);
 };
 
+let focusInFlight = null;
+function clearFocusSelection() {
+  focusInFlight = null;
+  if (pendingFocus || (board?.focusedSessionId && activeTaskId !== board.focusedSessionId)) {
+    pendingFocus = null;
+    activeTaskId = null;
+    applyBoard(board);
+  }
+}
 window.doFocus = async id => {
   const t = (board.tasks || []).find(x => x.id === id);
   if (!t || (t.tabClosed && openingIds.has(id))) return;
+  if (!t.tabClosed && focusInFlight?.id === id && focusInFlight.seq === focusClickSeq
+      && Date.now() - focusInFlight.at < 3500) return;
   const seq = ++focusClickSeq;
   if (!t.tabClosed) {
-    pendingFocus = { id, prevFocusedId: board?.focusedSessionId || '', seq, at: Date.now() };
+    const at = Date.now();
+    focusInFlight = { id, seq, at };
+    pendingFocus = { id, prevFocusedId: board?.focusedSessionId || '', seq, at };
     activeTaskId = id;
+  } else {
+    clearFocusSelection();
   }
   closePopMenu();
   render();
@@ -2866,10 +2884,10 @@ window.doFocus = async id => {
     tabClosed: Boolean(t.tabClosed),
     watermark: t.watermark || null,
   }).catch(() => ({ ok: false }));
+  if (focusInFlight?.seq === seq) focusInFlight = null;
   if (seq !== focusClickSeq) return;
   if (res?.mode === 'closed_hint') {
-    pendingFocus = null;
-    if (!t.tabClosed) applyBoard(board);
+    clearFocusSelection();
     toggleDrawer(id);
     return;
   }
@@ -3189,6 +3207,7 @@ window.doViewArchived = async id => {
   if (!a) return;
   if (openingIds.has(id)) return;
   const seq = ++focusClickSeq;
+  clearFocusSelection();
   const res = await req('zhixu.resume_archived', { ...a, pullBack: false, allowAutoReopen: false }).catch(() => null);
   if (seq !== focusClickSeq) return;
   if (res?.mode === 'closed_hint') toggleDrawer(id);

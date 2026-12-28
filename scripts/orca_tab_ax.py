@@ -148,6 +148,7 @@ class _OrcaAX:
         self.cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
         self.libproc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
         self._tab_bar_container = None
+        self._tab_bar_epoch = None
         self._bind()
         self._cf_true = ctypes.c_void_p.in_dll(self.cf, 'kCFBooleanTrue').value
 
@@ -662,7 +663,13 @@ class _OrcaAX:
             self.cf.CFRelease(self._tab_bar_container)
             self._tab_bar_container = None
 
-    def active_tab(self, pid, only_frontmost=False, refresh_container=False):
+    def active_tab(self, pid, only_frontmost=False, refresh_container=False, cached_only=False, epoch=None):
+        if epoch is not None and epoch != getattr(self, '_tab_bar_epoch', None):
+            previous_epoch = getattr(self, '_tab_bar_epoch', None)
+            if previous_epoch is not None and epoch < previous_epoch:
+                return dict(ok=False, reason='stale_ax_epoch')
+            self.clear_tab_bar_container()
+            self._tab_bar_epoch = epoch
         if only_frontmost and not self.is_frontmost(pid):
             return dict(ok=True, frontmost=False, skipped=True)
         if self._tab_bar_container and not refresh_container:
@@ -670,6 +677,8 @@ class _OrcaAX:
             if result and result['activeCount']:
                 return dict(ok=True, frontmost=True, cached=True, **result)
 
+        if cached_only:
+            return dict(ok=False, reason='active_tab_cache_miss')
         self.clear_tab_bar_container()
         tabs, owned = self.scan_tab_bar(pid, include_all_pills=True)
         try:
@@ -1433,6 +1442,13 @@ def main() -> int:
 
 
 def _dispatch(ax, pid, action, target, fallbacks):
+    epoch = None
+    if action in ('active-tab', 'close-focused') and '--epoch' in fallbacks:
+        try:
+            epoch = int(fallbacks[fallbacks.index('--epoch') + 1])
+        except (IndexError, ValueError):
+            return {'ok': False, 'reason': 'invalid_ax_epoch'}
+
     if action == 'select-index':
         try:
             idx = int(target)
@@ -1448,7 +1464,7 @@ def _dispatch(ax, pid, action, target, fallbacks):
 
     if action == 'close-focused':
         if target:
-            live = ax.active_tab(pid, only_frontmost=True)
+            live = ax.active_tab(pid, only_frontmost=True, epoch=epoch)
             if live.get('activeCount') != 1 or json.loads(target) != [
                 live['activeIndex'], live['count'], live['activeTitle'],
             ]:
@@ -1460,7 +1476,8 @@ def _dispatch(ax, pid, action, target, fallbacks):
         return out
 
     if action == 'active-tab':
-        return ax.active_tab(pid, '--only-frontmost' in fallbacks, '--refresh-container' in fallbacks)
+        return ax.active_tab(pid, '--only-frontmost' in fallbacks, '--refresh-container' in fallbacks,
+                             '--cached-only' in fallbacks, epoch=epoch)
 
     if action == 'is-frontmost':
         return {'ok': True, 'frontmost': ax.is_frontmost(pid)}

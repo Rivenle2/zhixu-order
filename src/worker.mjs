@@ -182,6 +182,7 @@ export class TabAxDaemon {
     const child = this.launch(PYTHON_BIN, ['-B', TAB_AX_SCRIPT, '--pid', String(process.ppid), '--daemon'],
       { stdio: ['pipe', 'pipe', 'ignore'] });
     this.child = child;
+    this.consecutiveTimeouts = 0;
     const disconnect = () => this.disconnect(child);
     child.once('error', disconnect);
     child.once('exit', disconnect);
@@ -196,6 +197,7 @@ export class TabAxDaemon {
         const request = this.pending.get(id);
         if (!request) return;
         this.pending.delete(id);
+        this.consecutiveTimeouts = 0;
         clearTimeout(request.timer);
         request.resolve(result);
       } catch { disconnect(); }
@@ -227,6 +229,7 @@ export class TabAxDaemon {
             if (action === 'active-tab') {
               this.pending.delete(id);
               resolve({ ok: false, reason: 'ax_timeout' });
+              if (++this.consecutiveTimeouts >= 2) this.disconnect(child);
             } else {
               this.disconnect(child);
             }
@@ -960,7 +963,8 @@ export function selectAutoCloseWaitCandidates(tasks, attemptedMap, nowMs, cooldo
   });
 }
 
-const WS_DELAYS = [15, 25, 40, 60, 80, 100, 120, 150, 180];
+// Persisted workspace context normally arrives around 150–180 ms.
+const WS_DELAYS = [15, 25, 35, 35, 25, 25, 25, 40, 65, 100, 150, 180, 190];
 const LIVE_FOCUS_POLL_MS = 220;
 const LIVE_FOCUS_TTL_MS = 6500;
 
@@ -1042,11 +1046,46 @@ async function readWorkspaceContext(orca) {
     ? orca.host.call('workspace.readContext', {}).catch(() => null) : null;
 }
 
-async function waitForWorkspace({ read, readContext, inTarget, contextInTarget, delay, onOther = () => {} }) {
+function createWorkspaceSwitchGate() {
+  let active = null;
+  const switchState = { pendingTarget: null };
+  return async run => {
+    while (active) {
+      try {
+        const result = await active;
+        if (result?.reason === 'workspace_changed' || result?.workspaceChanged) {
+          throw new Error('workspace_changed');
+        }
+      } catch (err) {
+        if (err?.message === 'workspace_changed') throw err;
+      }
+    }
+    const operation = Promise.resolve().then(() => run(switchState));
+    active = operation;
+    try {
+      return await operation;
+    } finally {
+      active = null;
+    }
+  };
+}
+
+async function issueWorkspaceOpen(orca, state, workspaceId) {
+  const previous = state.pendingTarget;
+  state.pendingTarget = workspaceId;
+  const result = await orca.host.call('workspace.open', { workspaceId });
+  if (result?.ok === false || result?.opened === false) state.pendingTarget = previous;
+  return result;
+}
+
+async function waitForWorkspace({ read, readContext, inTarget, contextInTarget, delay, onOther = () => {}, onTarget = () => {}, targetReady = () => true }) {
   for (const ms of WS_DELAYS) {
     await delay(ms);
     const [profile, context] = await Promise.all([read(), readContext()]);
-    if (context?.workspaceId ? contextInTarget(context) : inTarget(profile)) return { profile, context };
+    if ((context?.workspaceId ? contextInTarget(context) : inTarget(profile)) && targetReady()) {
+      onTarget();
+      return { profile, context };
+    }
     onOther(profile, context);
   }
   throw new Error('workspace_switch_unconfirmed');
@@ -1061,29 +1100,36 @@ export function focusedOn(profile, sid, tabId) {
 }
 
 export async function focusVerified({ sid, tabId, title, engine, read, matches, runTabAx,
-  readLiveTab, targetWorkspace, delay, registry, allowIndex = true, onInput = () => {}, trace = {} }) {
+  readLiveTab, readLiveTabFresh, targetWorkspace, delay, registry, allowIndex = true, onInput = () => {}, trace = {} }) {
   const profile = await read();
   const slot = resolveTabSlot(profile, sid, tabId);
-  const digit = allowIndex && (!slot?.worktreeId || sameWorkspace(slot.worktreeId, targetWorkspace || profile.activeWorktreeId, registry))
-    ? pickTabIndexShortcut(profile, sid, tabId) : 0;
+  const slotInTarget = slot && (!slot.worktreeId
+    || sameWorkspace(slot.worktreeId, targetWorkspace || profile.activeWorktreeId, registry));
+  const index = slot?.index == null || slot.index === '' ? NaN : Number(slot.index);
+  const expectedIndex = slotInTarget && Number(slot.groupCount) === 1
+    && Number.isInteger(index) && index >= 0 ? index : -1;
+  const digit = allowIndex && slotInTarget ? pickTabIndexShortcut(profile, sid, tabId) : 0;
   const hasAxFocus = live => live?.ok && !live.skipped && live.activeCount === 1;
-  const liveMatches = (live, byIndex) => {
+  const liveMatches = live => {
     const byTitle = tabTitleMatches(live.activeTitle, title);
-    return (byIndex && digit > 0 && live.activeIndex + 1 === digit
-        && (defaultTabTitle(live.activeTitle) || defaultTabTitle(title) || byTitle))
-      || byTitle;
+    if (expectedIndex < 0) return byTitle;
+    return live.activeIndex === expectedIndex
+      && (byTitle || defaultTabTitle(live.activeTitle) || defaultTabTitle(title));
   };
-  const verify = async (delays, byIndex) => {
+  const verify = async delays => {
     for (const ms of delays) {
       await delay(ms);
       const [fresh, live] = await Promise.all([read(), readLiveTab?.()]);
-      if (hasAxFocus(live) ? liveMatches(live, byIndex) : matches(fresh)) return true;
+      if (hasAxFocus(live) ? liveMatches(live) : matches(fresh)) return true;
+      if (matches(fresh) && live?.cached && readLiveTabFresh) break;
     }
-    return false;
+    if (!readLiveTabFresh) return false;
+    const live = await readLiveTabFresh();
+    return hasAxFocus(live) ? liveMatches(live) : matches(await read());
   };
   if (matches(profile)) {
     const live = await readLiveTab?.();
-    if (!hasAxFocus(live) || liveMatches(live, true)) {
+    if (!hasAxFocus(live) || liveMatches(live)) {
       trace.method = 'native_already_focused';
       return true;
     }
@@ -1092,7 +1138,7 @@ export async function focusVerified({ sid, tabId, title, engine, read, matches, 
     trace.method = 'ctrl_' + digit;
     onInput('index');
     const key = await runTabAx('select-index', String(digit), ['--require-frontmost']);
-    if (key?.ok && await verify([20, 35, 55, 80, 110], true)) return true;
+    if (key?.ok && await verify([20, 35, 55, 80, 110])) return true;
     if (key?.reason === 'orca_not_frontmost') throw new Error(key.reason);
   }
   if (!sid) throw new Error('work_tab_unavailable');
@@ -1102,7 +1148,7 @@ export async function focusVerified({ sid, tabId, title, engine, read, matches, 
   onInput('ax');
   const result = await runTabAx('focus', candidate, ['--no-pointer', '--strict', '--require-frontmost']);
   if (!result?.ok) throw new Error(result?.reason || 'ax_failed');
-  if (!await verify([30, 50, 80, 120], true)) throw new Error('focus_unverified');
+  if (!await verify([30, 50, 80, 120])) throw new Error('focus_unverified');
   return true;
 }
 
@@ -1167,11 +1213,13 @@ export function manualCloseBatch({
 export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, setFlow,
   getRegistry, registry, sleep: delay = sleep, now = Date.now, protect = () => {},
   confirm = () => {}, refresh = () => {}, readContext = async () => null, readLiveTab,
+  syncAxWorkspace = () => {},
   publishFocus = () => {}, readFreshProfileFocus = async () => {
     if (store.profileCache) store.profileCache.wsRev = -1;
     return store.readProfileFocus();
   } }) {
-  return async function executeReviewAdvance(plan) {
+  return async function executeReviewAdvance(plan, { isRequestCurrent = () => true,
+    switchState = {}, observe = () => () => {} } = {}) {
     const { seq, action, emitStep = true } = plan;
     const started = now();
     const closedSid = plan.closedSnapshot?.sessionId || '';
@@ -1184,8 +1232,9 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
     const toWs = dest.ws || wsName(hostId);
     const trace = { method: '-', usedFallback: false };
     let before, baseline, context, liveBaseline, lastInput, sameWs = false, switchedWs = false, verified = false, rolledBack = false;
-    let reason = '-', takenOver = false, allowIndexDrift = false;
-    const isCurrent = () => seq === getFlow().switchSeq;
+    let reason = '-', takenOver = false, workspaceChanged = false, targetObserved = false, allowIndexDrift = false;
+    let stopObserving = () => {};
+    const isCurrent = () => isRequestCurrent() && seq === getFlow().switchSeq;
     const inTarget = p => p?.ok && (!hostId || sameWorkspace(p.activeWorktreeId, hostId, map, '', dest.wsPath));
     const matches = p => inTarget(p) && focusedOn(p, sid, tabId);
     const contextInTarget = ctx => !hostId || sameWorkspace(ctx?.workspaceId, hostId, map, ctx?.path, dest.wsPath);
@@ -1204,7 +1253,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
       takenOver = true;
       throw new Error('user_takeover');
     };
-    const ensureCurrent = () => { if (!isCurrent()) yieldFocus(); };
+    const ensureCurrent = () => { if (!isCurrent() || workspaceChanged) yieldFocus(); };
     const fresh = async () => {
       ensureCurrent();
       const p = await readFreshProfileFocus();
@@ -1242,7 +1291,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
     };
     const checkContext = async () => {
       const ctx = await readGuardedContext();
-      if (ctx?.workspaceId && !contextInTarget(ctx)) yieldFocus();
+      if (ctx?.workspaceId && !contextInTarget(ctx)) { workspaceChanged = true; yieldFocus(); }
     };
     let refreshContainer = false;
     const guardedLiveTab = readLiveTab && (async () => {
@@ -1278,11 +1327,12 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
       });
     };
     const open = async id => {
-      const response = await orca.host.call('workspace.open', { workspaceId: id });
-      if (response?.ok === false) throw new Error('workspace_open_failed');
+      const response = await issueWorkspaceOpen(orca, switchState, id);
+      if (response?.ok === false || response?.opened === false) throw new Error('workspace_open_failed');
     };
     const send = step => {
       const result = { ...step, verified, switchedWs, rolledBack, method: trace.method,
+        ...(workspaceChanged ? { workspaceChanged } : {}),
         usedFallback: trace.usedFallback, reason, hiddenClosedCount: plan.hiddenClosedCount || 0 };
       if (emitStep && step.mode && isCurrent()) {
         orca.panels.post('review.step', sanitizeJsonValue({ ...result, closedSnapshot: plan.closedSnapshot }));
@@ -1295,6 +1345,10 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
       before = baseline = snapshot(p);
       if (context?.workspaceId) before.hostWsId = toHostWorkspaceId(context.workspaceId, context.path, map);
       sameWs = context?.workspaceId ? contextInTarget(context) : inTarget(p);
+      if (sameWs && switchState.pendingTarget) {
+        if (!contextInTarget({ workspaceId: switchState.pendingTarget })) throw new Error('workspace_switch_unconfirmed');
+        switchState.pendingTarget = null;
+      }
       if (sameWs && matches(p) && !readLiveTab) {
         trace.method = 'native_already_focused';
       } else {
@@ -1305,21 +1359,36 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
           p = await guardedRead();
           ensureCurrent();
           if (context?.workspaceId || !matches(p)) {
+            stopObserving = observe(ctx => {
+              if (!ctx?.workspaceId) return;
+              if (contextInTarget(ctx)) targetObserved = true;
+              else if (targetObserved || !sameWorkspace(ctx.workspaceId, before.hostWsId, map, ctx.path)) workspaceChanged = true;
+            });
             await open(hostId);
             switchedWs = true;
             refreshContainer = true;
           }
           if (switchedWs) {
             ({ profile: p, context } = await waitForWorkspace({
-              read: fresh, readContext: readGuardedContext, inTarget, contextInTarget, delay,
+              read: readFreshProfileFocus, readContext, inTarget, contextInTarget, delay,
+              onTarget: () => { targetObserved = true; },
               onOther: (profile, ctx) => {
-                if (ctx?.workspaceId && !sameWorkspace(ctx.workspaceId, before.hostWsId, map, ctx.path)) yieldFocus();
-                if (!unchanged(profile, before) && !inTarget(profile) && profile.focusedSessionId !== closedSid) yieldFocus();
+                const observed = ctx?.workspaceId || profile?.activeWorktreeId;
+                if (workspaceChanged || (observed
+                  && !sameWorkspace(observed, before.hostWsId, map, ctx?.path))) {
+                  workspaceChanged = true;
+                  yieldFocus();
+                }
+                if (isCurrent() && !unchanged(profile, before) && !inTarget(profile)
+                  && profile.focusedSessionId !== closedSid) yieldFocus();
               },
             }));
+            if (!workspaceChanged) switchState.pendingTarget = null;
+            ensureCurrent();
             if (inTarget(p)) baseline = snapshot(p);
           }
         }
+        syncAxWorkspace(context?.workspaceId ? context : { workspaceId: p.activeWorktreeId });
         liveBaseline = await rememberLiveTab();
         if (matches(p) && !readLiveTab) trace.method = switchedWs ? 'workspace_active_tab' : 'native_already_focused';
         else await focusVerified({ sid, tabId, title: dest.title, engine: dest.agent || dest.engine,
@@ -1337,13 +1406,14 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
       reason = err.message || 'failed';
       if (reason === 'orca_not_frontmost') takenOver = true;
       allowIndexDrift = false;
-      if (!takenOver && switchedWs && isCurrent() && !verified) {
+      if (!takenOver && !workspaceChanged && switchedWs && isCurrent() && !verified) {
         try {
           await front();
           await guardInput();
           const latest = await guardedRead(true);
           ensureCurrent();
           if (!matches(latest) && (context?.workspaceId || inTarget(latest))) {
+            stopObserving();
             await open(before.hostWsId);
             rolledBack = true;
           }
@@ -1361,6 +1431,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
         : '未能切到〔' + toWs + '〕的「' + title + '」' + back;
       return send({ mode: 'failed', message });
     } finally {
+      stopObserving();
       if (!verified && isCurrent()) {
         setFlow(resetReviewFlow(getFlow()));
         refresh();
@@ -1372,6 +1443,8 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
 
 export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   const tabAx = new TabAxDaemon();
+  // A scan already running when the user clicks cannot block the input daemon.
+  const livePollAx = new TabAxDaemon();
   const runTabAx = tabAx.run.bind(tabAx);
   const handlePanel = (name, handler) => orca.panels.handle(name, async input =>
     sanitizeJsonValue(await handler(input)));
@@ -1405,37 +1478,62 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   let lastDisplaySnapshot = null;
   let lastSignature = '';
   let lastFocusedContext = null;
+  const withWorkspaceSwitch = createWorkspaceSwitchGate();
   let focusRequestSeq = 0;
   let liveFocusHint = null;
   let liveFocusInputs = null;
   let liveAxState = null;
   let liveAxDirty = true;
   let liveAxEpoch = 0;
+  let liveAxWorkspace = null;
   let livePollInFlight = false;
+  let focusBusyCount = 0;
+  const workspaceFocusObservers = new Set();
   let disposed = false;
 
   function setLiveFocusHint(target, wsId, profile, source) {
     liveFocusHint = { ...target, wsId, source, at: Date.now(), baseWsRev: profile?.wsRev, baseFocus: profile };
   }
 
-  const readLiveTab = (refresh = false) => runTabAx('active-tab', '',
-    refresh ? ['--only-frontmost', '--refresh-container'] : ['--only-frontmost'], { timeout: 600 });
+  function beginFocus() {
+    focusBusyCount += 1;
+    return () => {
+      focusBusyCount -= 1;
+      if (!focusBusyCount && liveAxDirty) void pollLiveFocus();
+    };
+  }
+
+  function alignLiveAxWorkspace(context, force = false) {
+    if (!force && (!context?.workspaceId || sameWorkspace(context.workspaceId,
+      liveAxWorkspace?.workspaceId, workspaceRegistry, context.path, liveAxWorkspace?.path))) return;
+    liveAxWorkspace = context;
+    liveAxDirty = true;
+    liveAxState = null;
+    liveAxEpoch += 1;
+  }
+
+  const readLiveTab = (refresh = false, cachedOnly = false) => {
+    const flags = ['--only-frontmost', '--epoch', String(liveAxEpoch)];
+    if (refresh) flags.push('--refresh-container');
+    if (cachedOnly) flags.push('--cached-only');
+    return runTabAx('active-tab', '', flags, { timeout: 600 });
+  };
 
   async function pollLiveFocus() {
-    if (disposed || livePollInFlight || !liveFocusInputs) return;
+    if (disposed || focusBusyCount || livePollInFlight || !liveFocusInputs) return;
     livePollInFlight = true;
     const epoch = liveAxEpoch;
     const hintAtStart = liveFocusHint;
     const requestAtStart = focusRequestSeq;
     const profileFocus = liveFocusInputs.profileFocus;
-    const flags = ['--only-frontmost'];
+    const flags = ['--only-frontmost', '--epoch', String(epoch)];
     if (liveAxDirty) flags.push('--refresh-container');
     try {
       const [ax, freshContext] = await Promise.all([
-        runTabAx('active-tab', '', flags, { timeout: 600 }),
+        livePollAx.run('active-tab', '', flags, { timeout: 600 }),
         liveAxDirty ? readWorkspaceContext(orca) : Promise.resolve(null),
       ]);
-      if (disposed || epoch !== liveAxEpoch || requestAtStart !== focusRequestSeq || hintAtStart !== liveFocusHint) return;
+      if (disposed || focusBusyCount || epoch !== liveAxEpoch || requestAtStart !== focusRequestSeq || hintAtStart !== liveFocusHint) return;
       if (!ax?.ok || ax.skipped || ax.activeCount !== 1) return;
       if (freshContext?.workspaceId) lastFocusedContext = freshContext;
       const ctx = lastFocusedContext;
@@ -1450,7 +1548,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (target.kind === 'non_chat') {
         target.activeBrowserTab = await store.readBrowserTabById(
           profileFocus.openTabWorktreeByTabId?.[target.tabId] || wsId, target.tabId);
-        if (disposed || epoch !== liveAxEpoch || requestAtStart !== focusRequestSeq || hintAtStart !== liveFocusHint) return;
+        if (disposed || focusBusyCount || epoch !== liveAxEpoch || requestAtStart !== focusRequestSeq || hintAtStart !== liveFocusHint) return;
       }
       liveAxState = signature;
       const current = applyLiveFocusOverride(profileFocus, liveFocusHint, { workspaceRegistry });
@@ -1606,6 +1704,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   async function collectSnapshot(reason = 'event', forcePost = false) {
     const flowAtRead = reviewFlow;
+    const focusSeqAtRead = focusRequestSeq;
     const contextEpochAtRead = liveAxEpoch;
     const needHydration = !liveRegistry.isHydrated() || hydrationFailedAt || reason === 'init'
       || reason === 'cmd.refresh' || manualHydrationRequested;
@@ -1886,7 +1985,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       let reviewPlan;
       let settlementPreview;
       if (chatRes.ok && profileRes.ok) {
-        if (flowAtRead === reviewFlow) {
+        if (flowAtRead === reviewFlow && focusSeqAtRead === focusRequestSeq) {
           const settling = settlingReviewSids.get(reviewFlow.currentSid);
           if (settling?.seq === reviewFlow.switchSeq && !curLiveIds.has(reviewFlow.currentSid)) {
             // 完结请求仍负责续切。关页已生效时，面板先用同一计划显示下一条。
@@ -1957,7 +2056,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       scheduleAlarm(snap.nextAlarmMs);
       if (['next', 'origin', 'top_me'].includes(reviewPlan?.action)) {
         // 聚焦在本轮采集退出后执行，避免占住 inFlight。
-        setImmediate(() => { void executeReviewAdvance(reviewPlan); });
+        setImmediate(() => { void executeReviewAdvance(reviewPlan, focusSeqAtRead); });
       } else if (reviewPlan?.action === 'cleared' || reviewPlan?.action === 'brake') {
         if (reviewFlow === reviewPlan.flow) {
           orca.panels.post('review.step', sanitizeJsonValue({
@@ -2262,8 +2361,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     };
   }
 
-  const executeReviewAdvance = createReviewAdvanceExecutor({
-    orca, store, runTabAx, readFreshProfileFocus, readLiveTab,
+  const advanceReview = createReviewAdvanceExecutor({
+    orca, store, runTabAx, readFreshProfileFocus, readLiveTab, syncAxWorkspace: alignLiveAxWorkspace,
     readContext: () => readWorkspaceContext(orca),
     publishFocus: (target, wsId, profile) => setLiveFocusHint(target, wsId, profile, 'focus_cmd'),
     getRegistry: () => workspaceRegistry,
@@ -2271,6 +2370,24 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     confirm: confirmReviewFocus, protect: landing => { postClearProtectedMe = landing; },
     refresh: () => scheduleDebouncedRefresh('review_advance', 25, { forcePost: true, priority: true }),
   });
+
+  async function executeReviewAdvance(plan, reqSeq) {
+    const endFocus = beginFocus();
+    try {
+      return await withWorkspaceSwitch(switchState => advanceReview(plan, {
+        switchState, isRequestCurrent: () => reqSeq === focusRequestSeq,
+        observe: fn => {
+          workspaceFocusObservers.add(fn);
+          return () => workspaceFocusObservers.delete(fn);
+        },
+      }));
+    } catch (err) {
+      if (err?.message !== 'workspace_changed') throw err;
+      return { verified: false, reason: 'user_takeover' };
+    } finally {
+      endFocus();
+    }
+  }
 
   handlePanel('review.fold_state', async ({ open } = {}) => {
     reviewFoldOpen = Boolean(open);
@@ -2285,19 +2402,33 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   async function focusChatTab({ workspaceId, id, title, sid, tabId = '', engine, allowIndexShortcut = true,
-    allowWorkspaceSwitch = true, reviewGuard = null }) {
-    const seq = ++focusRequestSeq;
+    allowWorkspaceSwitch = true, reviewGuard = null }, seq) {
     const task = lastSnapshot?.tasks?.find(t => (id && t.id === id) || (sid && t.sessionId === sid));
     const resolvedTabId = tabId || task?.tabId || '';
     const hostId = toHostWorkspaceId(workspaceId, task?.wsPath, workspaceRegistry);
     let origin;
     let switchedWs = false;
+    let workspaceTakenOver = false;
+    let targetConfirmed = false;
+    let pendingPreviousTarget = null;
+    let observedPreviousTarget = false;
     const trace = {};
     const same = (ws, wsPath) => !hostId || sameWorkspace(ws, hostId, workspaceRegistry, wsPath, task?.wsPath);
     const contextInTarget = ctx => same(ctx.workspaceId, ctx.path);
     const inTarget = p => p?.ok && same(p.activeWorktreeId);
+    const isUnexpectedWorkspace = ctx => ctx?.workspaceId && !contextInTarget(ctx)
+      && (targetConfirmed || !origin || !sameWorkspace(ctx.workspaceId, origin.workspaceId, workspaceRegistry, ctx.path, origin.path));
+    const observeWorkspace = ctx => {
+      // An event may expose a manual switch before it reaches persisted context.
+      if (!ctx?.workspaceId) return;
+      if (contextInTarget(ctx)) targetConfirmed = true;
+      else if (!targetConfirmed && pendingPreviousTarget && sameWorkspace(ctx.workspaceId, pendingPreviousTarget, workspaceRegistry, ctx.path)) {
+        observedPreviousTarget = true;
+      } else if (isUnexpectedWorkspace(ctx)) workspaceTakenOver = true;
+    };
     const check = async () => {
       if ((reviewGuard && !await reviewGuard()) || seq !== focusRequestSeq) throw new Error('superseded');
+      if (workspaceTakenOver) throw new Error('workspace_changed');
     };
     const read = async () => {
       const profile = await readFreshProfileFocus();
@@ -2306,11 +2437,10 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       return profile;
     };
     const readContext = () => readWorkspaceContext(orca);
-    let refreshContainer = false;
-    const guardedLiveTab = async () => {
-      const refresh = refreshContainer;
-      refreshContainer = false;
-      const [ctx, ax] = await Promise.all([readContext(), readLiveTab(refresh)]);
+    const guardedLiveTab = async (refresh = false) => {
+      const cachedOnly = !refresh && (switchedWs || trace.method?.startsWith('ctrl_'));
+      const ax = await readLiveTab(refresh, Boolean(cachedOnly));
+      const ctx = await readContext();
       await check();
       if (ctx?.workspaceId && !contextInTarget(ctx)) throw new Error('workspace_changed');
       return ax;
@@ -2318,33 +2448,74 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const guardedAx = async (action, target, flags) => {
       const ctx = await readContext();
       await check();
-      if (ctx?.workspaceId && !contextInTarget(ctx)) throw new Error('workspace_changed');
+      if (!(ctx?.workspaceId ? contextInTarget(ctx) : inTarget(await read()))) throw new Error('workspace_changed');
+      await check();
       return runTabAx(action, target, flags, { beforeRetry: async () => {
         const latest = await readContext();
         await check();
         return latest?.workspaceId ? contextInTarget(latest) : inTarget(await read());
       } });
     };
+    const endFocus = beginFocus();
     try {
-      let [profile, context] = await Promise.all([read(), readContext()]);
-      if (!(context?.workspaceId ? contextInTarget(context) : inTarget(profile))) {
-        if (!allowWorkspaceSwitch || reviewGuard || !orca.host.has('workspace.open')) throw new Error('workspace_changed');
-        origin = context?.workspaceId ? context : { workspaceId: profile.activeWorktreeId };
-        const opened = await orca.host.call('workspace.open', { workspaceId: hostId });
-        if (opened?.ok === false) throw new Error('workspace_open_failed');
-        switchedWs = true;
-        refreshContainer = true;
-        ({ profile, context } = await waitForWorkspace({
-          read, readContext, inTarget, contextInTarget, delay: sleep,
-          onOther: (_, ctx) => {
-            if (ctx?.workspaceId && !sameWorkspace(ctx.workspaceId, origin.workspaceId, workspaceRegistry, ctx.path, origin.path)) {
-              throw new Error('workspace_changed');
-            }
-          },
-        }));
-      }
+      const { profile, context } = await withWorkspaceSwitch(async switchState => {
+        await check();
+        let [profile, context] = await Promise.all([read(), readContext()]);
+        await check();
+        const alreadyInTarget = context?.workspaceId ? contextInTarget(context) : inTarget(profile);
+        pendingPreviousTarget = switchState.pendingTarget
+          && !same(switchState.pendingTarget) ? switchState.pendingTarget : null;
+        const needsCorrection = Boolean(pendingPreviousTarget && alreadyInTarget);
+        if (!alreadyInTarget || needsCorrection) {
+          if (!allowWorkspaceSwitch || reviewGuard || !orca.host.has('workspace.open')) throw new Error('workspace_changed');
+          origin = context?.workspaceId ? context : { workspaceId: profile.activeWorktreeId };
+          workspaceFocusObservers.add(observeWorkspace);
+          let previousTargetPersisted = false;
+          const isPrevious = ctx => pendingPreviousTarget && sameWorkspace(ctx?.workspaceId,
+            pendingPreviousTarget, workspaceRegistry, ctx?.path);
+          const openAndConfirm = async () => {
+            const opened = await issueWorkspaceOpen(orca, switchState, hostId);
+            if (opened?.ok === false || opened?.opened === false) throw new Error('workspace_open_failed');
+            switchedWs = true;
+            // Settle the issued open even if its click has since been superseded.
+            return waitForWorkspace({
+              read: readFreshProfileFocus, readContext, inTarget, contextInTarget, delay: sleep,
+              targetReady: () => !needsCorrection || targetConfirmed || previousTargetPersisted
+                || (!observedPreviousTarget && opened?.opened === true && (!opened.workspaceId || contextInTarget(opened))),
+              onTarget: () => { targetConfirmed = true; },
+              onOther: (current, ctx) => {
+                const observed = ctx?.workspaceId ? ctx : { workspaceId: current?.activeWorktreeId };
+                if (isPrevious(observed)) previousTargetPersisted = true;
+                // Disk may still show the origin after the target event. A new
+                // origin event, in contrast, is evidence of manual takeover.
+                if (!contextInTarget(observed) && !sameWorkspace(observed.workspaceId,
+                  origin.workspaceId, workspaceRegistry, observed.path, origin.path)) observeWorkspace(observed);
+                if (workspaceTakenOver) throw new Error('workspace_changed');
+              },
+            });
+          };
+          try {
+            ({ profile, context } = await openAndConfirm());
+          } catch (err) {
+            if (!needsCorrection || !previousTargetPersisted || err?.message !== 'workspace_switch_unconfirmed') throw err;
+            await check();
+            // The earlier open completed after the corrective open. Reissue
+            // the current intent once, now that the old destination is known.
+            ({ profile, context } = await openAndConfirm());
+          }
+        } else {
+          workspaceFocusObservers.add(observeWorkspace);
+        }
+        targetConfirmed = true;
+        if (workspaceTakenOver) throw new Error('workspace_changed');
+        switchState.pendingTarget = null;
+        alignLiveAxWorkspace(context?.workspaceId ? context : { workspaceId: profile?.activeWorktreeId });
+        return { profile, context };
+      });
+      await check();
       await focusVerified({ sid, tabId: resolvedTabId, title, engine, read, runTabAx: guardedAx, trace,
-        readLiveTab: guardedLiveTab, targetWorkspace: hostId, delay: sleep, registry: workspaceRegistry,
+        readLiveTab: guardedLiveTab, readLiveTabFresh: () => guardedLiveTab(true),
+        targetWorkspace: hostId, delay: sleep, registry: workspaceRegistry,
         allowIndex: allowIndexShortcut, matches: p => inTarget(p) && focusedOn(p, sid, resolvedTabId) });
       await check();
       if (context?.workspaceId) lastFocusedContext = context;
@@ -2353,16 +2524,27 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       scheduleDebouncedRefresh('focus_cmd', 15, { priority: true });
       return sanitizeJsonValue({ switchedWs, focusedTab: true, method: String(trace.method || ''), reason: '' });
     } catch (err) {
-      if (switchedWs && seq === focusRequestSeq && err?.message === 'tab_not_found'
-        && sid && await store.isSessionTabOpenState(sid) === 'closed') {
-        await restoreWorkspace(origin, hostId, task?.wsPath);
+      if (switchedWs && !workspaceTakenOver && seq === focusRequestSeq && err?.message === 'tab_not_found'
+        && sid && await store.isSessionTabOpenState(sid) === 'closed' && seq === focusRequestSeq && !workspaceTakenOver) {
+        await restoreWorkspace(origin, hostId, task?.wsPath, seq);
         switchedWs = false;
       }
       return sanitizeJsonValue({ switchedWs, focusedTab: false, method: String(trace.method || ''), reason: String(err?.message || '') });
+    } finally {
+      workspaceFocusObservers.delete(observeWorkspace);
+      endFocus();
     }
   }
 
-  async function openWorkspaceIfNeeded(workspaceId, wsPath, { onlyFrom } = {}) {
+  async function openWorkspaceIfNeeded(workspaceId, wsPath, options) {
+    try {
+      return await withWorkspaceSwitch(state => openWorkspace(state, workspaceId, wsPath, options));
+    } catch (err) {
+      return { ok: false, reason: err?.message || 'workspace_open_failed' };
+    }
+  }
+
+  async function openWorkspace(switchState, workspaceId, wsPath, { onlyFrom, reqSeq } = {}) {
     let hasHostContext = false;
     const readCurrent = async () => {
       let ctx = await readWorkspaceContext(orca);
@@ -2378,18 +2560,28 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const origin = await readCurrent();
     const hostId = toHostWorkspaceId(workspaceId, wsPath, workspaceRegistry);
     const at = (ctx, id, path) => ctx && sameWorkspace(ctx.workspaceId, id, workspaceRegistry, ctx.path, path);
+    if (reqSeq !== undefined && reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
     if (!hostId) return { ok: false, reason: 'workspace_unknown' };
-    if (at(origin, hostId, wsPath)) return { ok: true, switchedWs: false };
+    if (at(origin, hostId, wsPath)) {
+      if (!switchState.pendingTarget || at({ workspaceId: switchState.pendingTarget }, hostId, wsPath)) {
+        switchState.pendingTarget = null;
+        return { ok: true, switchedWs: false };
+      }
+      return { ok: false, reason: 'workspace_switch_unconfirmed' };
+    }
     // 失败回退时若本人已切到第三处，保留本人选择。
     if (onlyFrom && !at(origin, onlyFrom.workspaceId, onlyFrom.path)) return { ok: false, reason: 'workspace_changed' };
     if (!orca.host.has('workspace.open')) return { ok: false, reason: 'workspace_open_unsupported' };
     try {
-      const result = await orca.host.call('workspace.open', { workspaceId: hostId });
+      const result = await issueWorkspaceOpen(orca, switchState, hostId);
       if (result?.ok === false || result?.opened === false) return { ok: false, reason: 'workspace_open_failed' };
       for (const ms of WS_DELAYS) {
         await sleep(ms);
         const current = await readCurrent();
-        if (at(current, hostId, wsPath)) return { ok: true, switchedWs: true, origin };
+        if (at(current, hostId, wsPath)) {
+          switchState.pendingTarget = null;
+          return { ok: true, switchedWs: true, origin };
+        }
         if (current && (!origin || !at(current, origin.workspaceId, origin.path))) {
           return { ok: false, reason: 'workspace_changed' };
         }
@@ -2398,6 +2590,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           const profile = await readFreshProfileFocus();
           const active = profile?.ok && profile.activeWorktreeId;
           if (active && sameWorkspace(active, hostId, workspaceRegistry, '', wsPath)) {
+            switchState.pendingTarget = null;
             lastFocusedContext = { workspaceId: hostId, path: wsPath };
             return { ok: true, switchedWs: true, origin };
           }
@@ -2408,6 +2601,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         // 普通 ok 不足以放行。宿主明确打开且没有新标签上下文，才可用回执代替。
         if (result?.opened === true && (!result.workspaceId || at(result, hostId, wsPath))
             && (!hasHostContext || ms === WS_DELAYS.at(-1))) {
+          switchState.pendingTarget = null;
           lastFocusedContext = { workspaceId: hostId, path: wsPath };
           return { ok: true, switchedWs: true, origin };
         }
@@ -2418,9 +2612,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     return { ok: false, origin, reason: 'workspace_switch_unconfirmed' };
   }
 
-  async function restoreWorkspace(origin, workspaceId, path) {
+  async function restoreWorkspace(origin, workspaceId, path, reqSeq) {
     if (!origin?.workspaceId) return;
-    const result = await openWorkspaceIfNeeded(origin.workspaceId, origin.path, { onlyFrom: { workspaceId, path } });
+    const result = await openWorkspaceIfNeeded(origin.workspaceId, origin.path, { onlyFrom: { workspaceId, path }, reqSeq });
     if (!result.ok) orca.log?.(`zhixu-order restore workspace: ${result.reason}`);
   }
 
@@ -2432,16 +2626,41 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     return result;
   });
 
-  async function focusSession(input) {
+  let focusInFlight = null;
+
+  function focusSession(input) {
     const { workspaceId, id, title, sessionId, tabId, engine, agent, tabClosed } = input;
     const task = id ? (lastSnapshot?.tasks || []).find((x) => x.id === id) : null;
     const resolvedTitle = String(title || task?.title || '');
     const resolvedWsId = String(workspaceId || task?.workspaceId || '');
     const resolvedTabId = String(tabId || task?.tabId || '');
     const resolvedAgent = String(agent || task?.agent || engine || task?.engine || '');
-    const sid = String(sessionId || task?.sessionId || (String(id || '').startsWith('orca_') ? String(id).slice(5) : ''));
+    const sid = String(sessionId || task?.sessionId || (String(id || '').startsWith('orca_') ? String(id).slice(5) : ''))
+      .trim().replace(/^orca_session_id:/i, '').replace(/^orca_/i, '');
+    const wasClosed = tabClosed || task?.tabClosed;
+    const key = sid ? 'sid:' + sid.toLowerCase() : id ? 'id:' + id : '';
+    if (!wasClosed && key && focusInFlight?.key === key && focusInFlight.seq === focusRequestSeq
+      && Date.now() - focusInFlight.at < 3500) {
+      return focusInFlight.promise;
+    }
+    const seq = ++focusRequestSeq;
+    const promise = performSessionFocus(input, { task, sid, resolvedTitle, resolvedWsId, resolvedTabId, resolvedAgent, wasClosed }, seq);
+    if (!wasClosed && key) {
+      const flight = { key, seq, at: Date.now(), promise: promise.finally(() => {
+        if (focusInFlight === flight) focusInFlight = null;
+      }) };
+      focusInFlight = flight;
+      return flight.promise;
+    }
+    return promise;
+  }
+
+  async function performSessionFocus(input, target, request) {
+    const { id, tabClosed } = input;
+    const { task, sid, resolvedTitle, resolvedWsId, resolvedTabId, resolvedAgent, wasClosed } = target;
     const returnClosedHint = async () => {
       if (!tabClosed && !task?.tabClosed) await requestRefresh('focus_closed', true);
+      if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       return {
         ok: true,
         switchedWs: false,
@@ -2453,11 +2672,10 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       };
     };
 
-    const request = ++focusRequestSeq;
     // 列表可能还没收到关页事件。跨区聚焦之前核实挂载，不为已收标签打开空工作区。
-    const wasClosed = tabClosed || task?.tabClosed;
     if (sid && !sid.startsWith('term-')) {
       const state = await store.isSessionTabOpenState(sid);
+      if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       const mounted = state === 'open' && wasClosed ? await profileHasChat(sid, resolvedTabId) : null;
       if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       if (state === 'closed' || (wasClosed && !mounted)) return returnClosedHint();
@@ -2493,18 +2711,26 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       const terminalId = sid.slice(5);
       if (terminalId) {
         try {
-          const tf = await orca.host.call('terminal.focus', { terminalId });
+          const tf = await withWorkspaceSwitch(() => request === focusRequestSeq
+            ? orca.host.call('terminal.focus', { terminalId }) : null);
+          if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
           if (tf?.focused) {
             await requestRefresh('focus', true);
+            if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
             return { ok: true, switchedWs: true, focusedTab: true, method: 'terminal.focus' };
           }
-        } catch {}
+        } catch (err) {
+          if (err?.message === 'workspace_changed') return { ok: false, reason: 'workspace_changed' };
+        }
       }
     }
 
-    const r = await focusChatTab({ workspaceId: resolvedWsId, id, title: resolvedTitle, sid, tabId: resolvedTabId, engine: resolvedAgent });
+    if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
+    const r = await focusChatTab({ workspaceId: resolvedWsId, id, title: resolvedTitle, sid, tabId: resolvedTabId, engine: resolvedAgent }, request);
+    if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
     if (!r.focusedTab && r.reason === 'tab_not_found' && sid && !sid.startsWith('term-')) {
       const tabState = await store.isSessionTabOpenState(sid);
+      if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       if (tabState === 'closed') {
         finishReviewFocus(false);
         return returnClosedHint();
@@ -2592,7 +2818,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
    * 压缩会产生一次新的系统提交；关标签前必须确认原意图未被改写且无额外用户发言，
    * 再用本次压缩后的最新水位刷新意图记录，避免已收页列表把该会话误判失效而丢弃。
    */
-  function scheduleCloseAfterCompact({ key, sid, title, workspaceId, requestId, fieldName, markedAt = 0, autoClose }) {
+  function scheduleCloseAfterCompact({ key, sid, title, workspaceId, requestId, fieldName, markedAt = 0, autoClose, reqSeq }) {
     if (!sid || !title || !requestId) return;
     const expectedSeq = closeCancelSeqByKey.get(key) || 0;
     void (async () => {
@@ -2629,7 +2855,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         });
         if (!kept) return;
 
-        const closed = await enqueueTabClose(key, (isCancelled) => closeTabForSession(title, workspaceId, { sid, isCancelled }));
+        const closed = await enqueueTabClose(key, (isCancelled) => closeTabForSession(title, workspaceId, { sid, isCancelled, reqSeq }));
         if (closed) {
           mutateUserAction(paths, 'mark_closed_tab', { id: key, field: fieldName, at: markedAt });
           await sleep(90);
@@ -2647,7 +2873,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
    * 3. 关成后补记 closedTab（按本次写入时间戳核对，不覆盖更新的操作）；
    * 4. 读回本轮快照核对真落进目标分组才报成功，没落进就如实返回失败。
    */
-  async function moveIntentAndClose(input, { action, field, target, refreshReason }) {
+  async function moveIntentAndClose(input, { action, field, target, refreshReason, reqSeq }) {
     const key = String(input.id || '');
     if (!key) return { ok: false, reason: 'missing_id', message: '缺少会话编号' };
     const task = (lastSnapshot?.tasks || []).find((x) => x.id === key);
@@ -2697,7 +2923,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const canAutoClose = Boolean(title && !compacted && !alreadyClosed && sid && !sid.startsWith('term-'));
     let closedTab = alreadyClosed;
     if (canAutoClose) {
-      closedTab = await enqueueTabClose(key, (isCancelled) => closeTabForSession(title, workspaceId, { sid, tabId: task?.tabId || '', engine, isCancelled }));
+      closedTab = await enqueueTabClose(key, (isCancelled) => closeTabForSession(title, workspaceId, { sid, tabId: task?.tabId || '', engine, isCancelled, reqSeq }));
       if (closedTab) {
         mutateUserAction(paths, 'mark_closed_tab', { id: key, field, at: markedAt });
         await sleep(90);
@@ -2705,7 +2931,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       }
     }
     if (compacted && compactReqId && !alreadyClosed) {
-      scheduleCloseAfterCompact({ key, sid, title, workspaceId, requestId: compactReqId, fieldName: field, markedAt });
+      scheduleCloseAfterCompact({ key, sid, title, workspaceId, requestId: compactReqId, fieldName: field, markedAt, reqSeq });
     }
 
     let landedTask;
@@ -2747,11 +2973,11 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   handlePanel('zhixu.defer', (input = {}) => safeMoveIntent(input, {
-    action: 'defer', field: '放一放', target: 'defer', refreshReason: 'defer',
+    action: 'defer', field: '放一放', target: 'defer', refreshReason: 'defer', reqSeq: ++focusRequestSeq,
   }));
 
   handlePanel('zhixu.move_wait', (input = {}) => safeMoveIntent(input, {
-    action: 'move_wait', field: '转等别人回', target: 'wait', refreshReason: 'move_wait',
+    action: 'move_wait', field: '转等别人回', target: 'wait', refreshReason: 'move_wait', reqSeq: ++focusRequestSeq,
   }));
 
   handlePanel('zhixu.mark_wait_sent', async (input = {}) => {
@@ -2779,13 +3005,14 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   async function closeTabForSession(title, targetWorkspaceId, {
-    sid = '', tabId = '', engine = '', isCancelled = () => false, onlyIfUnfocused = false, allowCloseFocused = true, onExactClose = null, reviewClose = false,
+    sid = '', tabId = '', engine = '', reqSeq, isCancelled = () => false, onlyIfUnfocused = false, allowCloseFocused = true, onExactClose = null, reviewClose = false,
   } = {}) {
-    if (!sid || sid.startsWith('term-') || isCancelled()) return false;
+    const shouldStop = () => isCancelled() || (reqSeq !== undefined && reqSeq !== focusRequestSeq);
+    if (!sid || sid.startsWith('term-') || shouldStop()) return false;
     const readState = () => store.isSessionTabOpenState(sid);
     const state = await readState();
     if (state === 'closed') return true;
-    if (state !== 'open' || isCancelled()) return false;
+    if (state !== 'open' || shouldStop()) return false;
 
     const readFocus = async () => applyLiveFocusOverride(
       await readFreshProfileFocus(), liveFocusHint, { workspaceRegistry });
@@ -2794,13 +3021,17 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       && (pf.focusedSessionId ? pf.focusedSessionId === sid : tabId && pf.activeTabId === tabId),
     );
     const closeAndVerify = async (action, axTitle) => {
-      if ((reviewClose && !await isOrcaFrontmost()) || isCancelled()) return 'unknown';
+      if ((reviewClose && !await isOrcaFrontmost()) || shouldStop()) return 'unknown';
       let flags = [];
       if (action === 'close-focused') {
         const live = await readExactActiveTab({ sid, tabId, workspaceId: targetWorkspaceId });
-        if (!live || isCancelled()) return 'unknown';
+        if (!live || shouldStop()) return 'unknown';
         axTitle = JSON.stringify([live.activeIndex, live.count, live.activeTitle]);
         flags = ['--require-frontmost'];
+        if (Number.isInteger(live.epoch)) {
+          if (live.epoch !== liveAxEpoch) return 'unknown';
+          flags.push('--epoch', String(live.epoch));
+        }
         onExactClose?.();
       }
       const ownUntil = Date.now() + 30_000;
@@ -2808,7 +3039,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       const axResult = await runTabAx(action, axTitle, flags);
       let result = 'unknown';
       for (const delay of [60, 100, 140, 220]) {
-        if (isCancelled()) return 'unknown';
+        if (shouldStop()) return 'unknown';
         await sleep(delay);
         result = await readState();
         if (result === 'closed') break;
@@ -2830,7 +3061,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       || '',
     );
     const needSwitch = Boolean(targetWorkspaceId && !sameWorkspace(targetWorkspaceId, prevWsId, workspaceRegistry));
-    if (needSwitch || isCancelled()) return false;
+    if (needSwitch || shouldStop()) return false;
     if (targetWorkspaceId && initialFocus?.activeWorktreeId
       && !sameWorkspace(initialFocus.activeWorktreeId, targetWorkspaceId, workspaceRegistry)) return false;
 
@@ -2843,7 +3074,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
     try {
       const currentFocus = await readFocus();
-      if (isCancelled()) return false;
+      if (shouldStop()) return false;
       const currentState = await readState();
       if (currentState !== 'open') return currentState === 'closed';
       if (onlyIfUnfocused && matchesFocus(currentFocus)) return false;
@@ -2857,18 +3088,18 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           || (browserTitle !== browserPrefix && browserPrefix.length >= 4 && title.startsWith(browserPrefix)))) return false;
         const visibleState = await closeAndVerify('close-visible', title);
         if (visibleState === 'closed') return true;
-        if (visibleState === 'unknown' || isCancelled()) return false;
+        if (visibleState === 'unknown' || shouldStop()) return false;
       }
 
       // 从 HTML 完结只按标题关闭。远程完结待过目也不能为了关页改变焦点。
-      if (!allowCloseFocused || reviewClose) return false;
+      if (!allowCloseFocused || reviewClose || reqSeq === undefined || shouldStop()) return false;
       const focus = await focusChatTab({
         workspaceId: targetWorkspaceId, id: `orca_${sid}`, title, sid, tabId, engine, allowWorkspaceSwitch: false,
-      });
+      }, reqSeq);
       if (focus.reason === 'superseded') return false;
       for (const delay of [0, 75, 125]) {
         if (delay) await sleep(delay);
-        if (isCancelled()) return false;
+        if (shouldStop()) return false;
         if (matchesFocus(await readFocus())) {
           return (await closeAndVerify('close-focused')) === 'closed';
         }
@@ -2907,7 +3138,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     }
   });
 
-  async function performSettleArchive(input = {}, { allowCloseFocused = true } = {}) {
+  async function performSettleArchive(input = {}, { allowCloseFocused = true, reqSeq = ++focusRequestSeq } = {}) {
     const key = String(input.id || '');
     if (!key) return { ok: false, reason: 'missing_id', message: '缺少会话编号' };
     const task = (lastSnapshot?.tasks || []).find((x) => x.id === key);
@@ -2957,7 +3188,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       const closedTab = (isTerminal || crossWorkspaceSkipped)
         ? alreadyClosed
         : (alreadyClosed || await enqueueTabClose(key, (isCancelled) => closeTabForSession(title, workspaceId, {
-          sid, tabId: task?.tabId || '', engine: input.engine || task?.engine || '', isCancelled, allowCloseFocused,
+          sid, tabId: task?.tabId || '', engine: input.engine || task?.engine || '', isCancelled, allowCloseFocused, reqSeq,
           onExactClose: () => { verifiedExactClose = true; },
           reviewClose: wasClosing && allowCloseFocused,
         })));
@@ -2985,7 +3216,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (shouldAdvance && verifiedExactClose && !alreadyClosed && closedTab) {
         await refreshFreshSnapshot('settle_archive');
         const profileFocus = await readFreshProfileFocus();
-        if (seq === reviewFlow.switchSeq && lastSnapshot) {
+        if (reqSeq === focusRequestSeq && seq === reviewFlow.switchSeq && lastSnapshot) {
           const curLiveIds = new Set(lastLiveIds);
           curLiveIds.delete(sid);
           const plan = planReviewAdvance({ ...reviewFlow, queueSids: prevQueueSids, originAnchor: savedOrigin }, {
@@ -2994,7 +3225,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           reviewFlow = plan.flow;
           const reviewAdvance = plan.action === 'cleared'
             ? { mode: 'cleared', remaining: 0, hiddenClosedCount: plan.hiddenClosedCount }
-            : await executeReviewAdvance({ ...plan, emitStep: false });
+            : await executeReviewAdvance({ ...plan, emitStep: false }, reqSeq);
           return { ok: true, closedTab, alreadyClosed, clearedWaits, ...(reviewAdvance ? { reviewAdvance } : {}) };
         }
       } else {
@@ -3019,11 +3250,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   handlePanel('zhixu.settle_archive', async (input = {}) => performSettleArchive(input));
 
   handlePanel('zhixu.batch_settle', async (input = {}) => {
+    const reqSeq = ++focusRequestSeq;
     const items = Array.isArray(input.items) ? input.items : [];
     let closedCount = 0;
     let message = '';
     for (const item of items) {
-      const result = await performSettleArchive(item);
+      if (reqSeq !== focusRequestSeq) break;
+      const result = await performSettleArchive(item, { reqSeq });
       if (result.ok) closedCount += 1;
       else message ||= result.message;
     }
@@ -3036,13 +3269,14 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
    * 借 Orca 原生「智能体会话历史」面板触发原生 agentSession.reveal 重开已关闭的聊天标签页，
    * 并轮询只读 agent_session_tabs 闭环核实目标 structuredSessionId 确实已重新打开。
    */
-  async function reopenClosedChatSession(input) {
+  async function reopenClosedChatSession(input, reqSeq = ++focusRequestSeq) {
     const trace = { switchedWs: false, btn: '', scope: '', stage: 'lookup' };
     let result;
     try {
-      result = await performReopen(input, trace);
-    } catch {
-      result = { ok: false, verified: false, mode: 'closed_unresumable', reason: trace.stage + '_failed' };
+      result = await performReopen(input, trace, reqSeq);
+    } catch (err) {
+      const reason = ['superseded', 'workspace_changed'].includes(err?.message) ? err.message : trace.stage + '_failed';
+      result = { ok: false, verified: false, mode: 'closed_unresumable', reason };
     }
     const output = { ...result, switchedWs: trace.switchedWs, btn: trace.btn, scope: trace.scope };
     logReopen('reopen-closed', input?.structuredSessionId, output);
@@ -3082,7 +3316,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     } catch { return null; }
   }
 
-  async function cleanupDefaultTerminal(before, hostId, wsPath, sid) {
+  async function cleanupDefaultTerminal(before, hostId, wsPath, sid, reqSeq = focusRequestSeq) {
     if (!before || !orca.host.has('terminal.read') || !orca.host.has('terminal.close')) return;
     const expected = wsPath.split('/').pop() || workspaceRegistry.byId.get(hostId)?.name;
     if (!expected) return;
@@ -3113,14 +3347,16 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (!terminalId || !await emptyShell(terminalId)) return;
       await sleep(120);
       if (await candidate() !== terminalId || !await focused() || !await emptyShell(terminalId)) return;
-      await orca.host.call('terminal.close', { terminalId });
+      if (reqSeq === focusRequestSeq) await orca.host.call('terminal.close', { terminalId });
     } catch {
       // 清理没有把握时保留终端，不影响聊天恢复结果。
       orca.log?.('zhixu-order reopen: default terminal cleanup skipped');
     }
   }
 
-  async function performReopen({ id, workspaceId, wsPath = '', structuredSessionId = '', agent = '', title = '', providerTitle = '' }, trace) {
+  async function performReopen({ id, workspaceId, wsPath = '', structuredSessionId = '', agent = '', title = '', providerTitle = '' }, trace, reqSeq) {
+    const check = () => { if (reqSeq !== focusRequestSeq) throw new Error('superseded'); };
+    check();
     if (reopenInFlight) return { ok: false, verified: false, mode: 'reopen_busy', reason: 'reopen_in_flight' };
     const structSid = String(structuredSessionId || '').trim();
     if (!structSid || structSid.startsWith('term-') || (id && id !== 'orca_' + structSid)) {
@@ -3132,6 +3368,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     try {
       // 旧抽屉、撤销快照和 HTML 返回入口也按原编号刷新两个标题，不能拿原生编号当结构化编号。
       const record = await store.findSessionByAnyId(structSid);
+      check();
       if (record?.sessionId !== structSid) {
         return { ok: false, verified: false, mode: 'closed_unresumable', reason: 'session_unconfirmed' };
       }
@@ -3144,12 +3381,16 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (!mappedId) return { ok: false, verified, mode: 'closed_unresumable', reason: 'workspace_unknown' };
       const inTarget = ctx => sameWorkspace(ctx?.workspaceId, mappedId, workspaceRegistry, ctx?.path, wsPath);
       let current = await reopenContext();
+      check();
       trace.stage = 'tab_check';
       const state = await store.isSessionTabOpenState(structSid);
+      check();
       const listed = state === 'open' ? await profileHasChat(structSid) : null;
+      check();
       if (state === 'open' && listed !== false) {
         trace.stage = 'focus';
-        const f = await focusChatTab({ workspaceId: mappedId, id, title: cleanTitle, sid: structSid, engine: agent });
+        const f = await focusChatTab({ workspaceId: mappedId, id, title: cleanTitle, sid: structSid, engine: agent }, reqSeq);
+        check();
         trace.switchedWs = Boolean(f.switchedWs);
         if (f.switchedWs) origin = current;
         if (f.focusedTab) {
@@ -3160,6 +3401,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         if (f.reason !== 'tab_not_found') return { ok: false, verified, mode: 'reopen_unconfirmed',
           reason: f.reason || 'focus_unverified' };
         current = await reopenContext();
+        check();
       }
       if (!['closed', 'open'].includes(state) || !cleanTitle) {
         return { ok: false, verified: false, mode: 'closed_unresumable', reason: cleanTitle ? 'tab_check_failed' : 'empty_title' };
@@ -3171,27 +3413,35 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (alternate && alternate !== cleanTitle) axArgs.push('--fallback-title', alternate);
       const cross = !inTarget(current);
       const before = cross ? await terminalSnapshot(mappedId) : null;
+      check();
       const direct = cross && Boolean(wsPath);
-      const reveal = args => runTabAx('reopen-closed', cleanTitle, args, { timeout: 12500 });
+      const reveal = args => withWorkspaceSwitch(() => {
+        check();
+        return runTabAx('reopen-closed', cleanTitle, args, { timeout: 12500, beforeRetry: () => reqSeq === focusRequestSeq });
+      });
       // 先在原区查找，原生工作树恢复会同时挂载聊天。提前打开空工作区会生成默认终端。
       let axRes;
       if (direct) {
         axRes = await reveal([...axArgs, '--all-first', '--worktree-only']);
+        check();
         if (axRes?.ok) {
           origin = current;
           const landed = await reopenContext();
+          check();
           trace.switchedWs = inTarget(landed);
           if (trace.switchedWs) lastFocusedContext = landed;
         }
       }
       if (!direct || axRes?.reason === 'worktree_btn_unavailable') {
         trace.stage = 'workspace_open';
-        const move = await openWorkspaceIfNeeded(workspaceId, wsPath, current ? { onlyFrom: current } : {});
+        const move = await openWorkspaceIfNeeded(workspaceId, wsPath, { onlyFrom: current, reqSeq });
+        check();
         trace.switchedWs ||= Boolean(move.switchedWs);
         origin ||= move.origin;
         if (!move.ok) return { ok: false, verified, mode: 'closed_unresumable', reason: move.reason };
         trace.stage = 'vault';
         axRes = await reveal(axArgs);
+        check();
       }
       trace.btn = axRes?.button || '';
       trace.scope = axRes?.scope || '';
@@ -3205,13 +3455,17 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       trace.stage = 'tab_check';
       for (let i = 0; i < 24; i += 1) {
         // 旧挂载行不能拿来给本次恢复验真，必须看到界面重新列出原编号。
-        if (await store.isSessionTabOpen(structSid)) {
+        const mounted = await store.isSessionTabOpen(structSid);
+        check();
+        if (mounted) {
           if (state === 'open') {
             const profile = await readFreshProfileFocus();
+            check();
             const restored = profile?.ok && (profile.focusedSessionId === structSid
               || (!listed && profile.openTabSessionIds?.includes(structSid)));
             if (!restored) {
               await sleep(100);
+            check();
               continue;
             }
           }
@@ -3220,20 +3474,23 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           break;
         }
         await sleep(100);
+        check();
       }
       if (verified && cross) {
         if (!trace.switchedWs) {
           const landed = await reopenContext();
+          check();
           trace.switchedWs = inTarget(landed);
           if (trace.switchedWs) lastFocusedContext = landed;
         }
-        if (trace.switchedWs) await cleanupDefaultTerminal(before, mappedId, wsPath, structSid);
+        if (trace.switchedWs) await cleanupDefaultTerminal(before, mappedId, wsPath, structSid, reqSeq);
+        check();
       }
       return { ok: verified, verified, method: 'vault_native_reopen',
         mode: verified ? 'reopened' : 'reopen_unconfirmed', reason: verified ? '' : 'tab_not_confirmed' };
     } finally {
       try {
-        if (!verified && origin) await restoreWorkspace(origin, workspaceId, wsPath);
+        if (!verified && origin && reqSeq === focusRequestSeq) await restoreWorkspace(origin, workspaceId, wsPath, reqSeq);
       } finally {
         reopenInFlight = false;
       }
@@ -3241,14 +3498,16 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   handlePanel('zhixu.reopen_tab', async (input = {}) => {
+    const reqSeq = ++focusRequestSeq;
     const rawId = String(input?.id || '');
     const idSid = rawId.startsWith('orca_') ? rawId.slice(5) : '';
     const sid = String(idSid || input?.structuredSessionId || input?.sessionId || '');
     let result;
     try {
-      result = await reopenClosedChatSession({ ...input, structuredSessionId: sid });
+      result = await reopenClosedChatSession({ ...input, structuredSessionId: sid }, reqSeq);
       if (result.ok) cachedSearchAt = 0;
       await requestRefresh('reopen_tab', true);
+      if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
     } catch {
       // 刷新失败不能推翻已经核实的打开结果。
       result = { ...result, ok: Boolean(result?.ok), mode: result?.mode || 'closed_unresumable',
@@ -3259,6 +3518,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   handlePanel('zhixu.resume_archived', async (input = {}) => {
+    const reqSeq = ++focusRequestSeq;
     const {
       id, sessionId, structuredSessionId, workspaceId, wsPath, agent, stillOpen, title,
       canPullBack, pullBack, keepClosing, allowAutoReopen = false,
@@ -3279,12 +3539,16 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
     const chat = structSid && !structSid.startsWith('term-');
     // 显式重开统一走带回退和日志的路径。仅查看与撤销要先核实，不主动打开历史。
-    const canFocus = allowAutoReopen !== true && (chat
-      ? (stillOpen || !wantRestore) && await store.isSessionTabOpenState(structSid) === 'open'
-        && await profileHasChat(structSid) === true
-      : stillOpen && !input.tabClosed);
+    let canFocus = allowAutoReopen !== true && !chat && stillOpen && !input.tabClosed;
+    if (allowAutoReopen !== true && chat && (stillOpen || !wantRestore)) {
+      const state = await store.isSessionTabOpenState(structSid);
+      if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
+      canFocus = state === 'open' && await profileHasChat(structSid) === true;
+      if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
+    }
     if (canFocus) {
-      const r = await focusChatTab({ workspaceId, id, title, sid: structSid || sessionId, engine: agent });
+      const r = await focusChatTab({ workspaceId, id, title, sid: structSid || sessionId, engine: agent }, reqSeq);
+      if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       if (r.focusedTab) {
         if (structSid || sessionId) ownClosedSids.delete(structSid || sessionId);
         if (wantRestore && canPullBack && id) {
@@ -3292,6 +3556,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         }
         resumeReviewFlow();
         await requestRefresh(wantRestore ? 'resume_open' : 'view_archived', true);
+        if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
         return { ok: true, mode: wantRestore ? 'focused' : 'viewed' };
       }
       if (r.reason !== 'tab_not_found') {
@@ -3300,6 +3565,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         }
         if (structSid || sessionId) ownClosedSids.delete(structSid || sessionId);
         await requestRefresh(wantRestore ? 'resume_open' : 'view_archived', true);
+        if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
         return wantRestore ? { ok: true, mode: 'pulled_back_no_focus' } : { ok: false, reason: r.reason || 'focus_failed' };
       }
     }
@@ -3309,9 +3575,11 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         if (id) mutateUserAction(paths, 'pull_back', restore);
         if (structSid || sessionId) ownClosedSids.delete(structSid || sessionId);
         await requestRefresh('pull_back_closed', true);
+        if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
         return { ok: true, mode: 'pulled_back_closed', tabStillClosed: true };
       }
       if (stillOpen) await requestRefresh('view_archived_closed', true);
+      if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       return { ok: true, switchedWs: false, mode: 'closed_hint', tabStillClosed: true };
     }
 
@@ -3324,7 +3592,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       agent,
       title,
       providerTitle: input.providerTitle,
-    });
+    }, reqSeq);
+    if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
     if (reopened.ok) {
       if (structSid || sessionId) ownClosedSids.delete(structSid || sessionId);
       if (wantRestore && id) {
@@ -3333,6 +3602,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       resumeReviewFlow();
       cachedSearchAt = 0;
       await requestRefresh(wantRestore ? 'reopen_restore' : 'reopen_view', true);
+      if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
       return {
         ok: true,
         mode: wantRestore ? 'reopened_restored' : 'reopened_view',
@@ -3470,20 +3740,24 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   async function readExactActiveTab({ sid, tabId, workspaceId, wsPath }) {
-    const epoch = liveAxEpoch;
+    const startEpoch = liveAxEpoch;
     const hint = liveFocusHint;
     const ctx = await readWorkspaceContext(orca);
-    if (!ctx?.workspaceId || (workspaceId && !sameWorkspace(ctx.workspaceId, workspaceId,
+    if (startEpoch !== liveAxEpoch || !ctx?.workspaceId || (workspaceId && !sameWorkspace(ctx.workspaceId, workspaceId,
       workspaceRegistry, ctx.path, wsPath))) return null;
     if (hint && (hint.sid !== sid || !sameWorkspace(ctx.workspaceId, hint.wsId, workspaceRegistry, ctx.path))) return null;
+    alignLiveAxWorkspace(ctx);
+    const epoch = liveAxEpoch;
     const profileFocus = await readFreshProfileFocus();
-    if (!profileFocus?.ok) return null;
+    if (!profileFocus?.ok || epoch !== liveAxEpoch) return null;
     const ax = await readLiveTab();
-    if (hint !== liveFocusHint || epoch !== liveAxEpoch) return null;
+    const latest = await readWorkspaceContext(orca);
+    if (hint !== liveFocusHint || epoch !== liveAxEpoch || !sameWorkspace(latest?.workspaceId,
+      ctx.workspaceId, workspaceRegistry, latest?.path, ctx.path)) return null;
     const target = resolveActiveTabFromAx(ax, { activeWorktreeId: ctx.workspaceId, profileFocus,
       liveAgents: liveFocusInputs?.liveAgents, workspaceRegistry });
     return target?.sid === sid && (!tabId || target.tabId === tabId)
-      && (!hint?.tabId || target.tabId === hint.tabId) ? ax : null;
+      && (!hint?.tabId || target.tabId === hint.tabId) ? { ...ax, epoch } : null;
   }
 
   async function verifyExactActiveTask(cur) {
@@ -3557,8 +3831,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   orca.commands.register('zhixu.currentReturn', async () => {
+    const reqSeq = ++focusRequestSeq;
     const result = await refreshedStatusTarget('cmd.currentReturn', { htmlOnly: true });
-    if (!result) return;
+    if (!result || reqSeq !== focusRequestSeq) return;
     const { meta, task } = result.target;
     const sid = meta.sessionId;
     let reopen = meta.tabClosed;
@@ -3566,9 +3841,11 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       const focused = await focusChatTab({
         workspaceId: meta.workspaceId, id: meta.id, title: meta.title, sid,
         tabId: meta.tabId, engine: task?.engine || meta.agent,
-      });
+      }, reqSeq);
+      if (reqSeq !== focusRequestSeq) return;
       if (!focused.focusedTab && focused.reason === 'tab_not_found') {
         const record = await store.findSessionByAnyId(sid);
+        if (reqSeq !== focusRequestSeq) return;
         reopen = Boolean(record && !record.isOpen);
       }
     }
@@ -3576,7 +3853,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       await reopenClosedChatSession({
         id: meta.id, workspaceId: meta.workspaceId, wsPath: meta.wsPath,
         structuredSessionId: sid, sessionId: sid, agent: meta.agent, title: meta.title,
-      });
+      }, reqSeq);
     }
     await requestRefresh('cmd.currentReturn.complete', true);
   });
@@ -3591,9 +3868,10 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     orca.panels.post('ctx.open', { id: cur.id, nonce });
   });
   orca.commands.register('zhixu.currentSettle', async () => {
+    const reqSeq = ++focusRequestSeq;
     // 每次执行前强制等完旧刷新并重新读取宿主当前激活标签，写入前再二次核验会话 ID 精确一致；失败或不匹配立即藏按钮并停止
     const result = await refreshedStatusTarget('cmd.currentSettle', { needsTask: true, idleOnly: true });
-    if (!result) return;
+    if (!result || reqSeq !== focusRequestSeq) return;
     const { target, snap } = result;
     const cur = target.task;
     if (cur.isBlank) {
@@ -3623,7 +3901,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       engine: cur.engine || '',
       tabClosed: Boolean(cur.tabClosed),
       watermark: cur.watermark || null,
-    }, { allowCloseFocused: target.via === 'chat' });
+    }, { allowCloseFocused: target.via === 'chat', reqSeq });
     orca.panels.post('settle.done', { snapshot, res });
   });
 
@@ -3658,10 +3936,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     }),
     orca.events.on('workspace.changed', (payload) => {
       lastFocusedContext = payload?.context || null;
-      liveAxDirty = true;
-      liveAxState = null;
-      liveAxEpoch += 1;
-      void pollLiveFocus();
+      alignLiveAxWorkspace(lastFocusedContext, true);
+      for (const observe of workspaceFocusObservers) observe(lastFocusedContext);
+      if (!focusBusyCount) void pollLiveFocus();
       scheduleDebouncedRefresh('workspace.changed', 15, { priority: true });
     }),
     orca.events.on('workspace.created', () => scheduleDebouncedRefresh('workspace.created', 180)),
@@ -3702,6 +3979,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       clearInterval(liveFocusTimer);
       reviewFlow = resetReviewFlow(reviewFlow);
       tabAx.close();
+      livePollAx.close();
       clearSbConfirm();
       if (alarmTimer) clearTimeout(alarmTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
