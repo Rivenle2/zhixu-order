@@ -1357,7 +1357,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
       const title = String(dest.title || '').slice(0, 24);
       const back = rolledBack ? '，已退回原工作区' : '';
       const message = reason === 'ambiguous_match'
-        ? '下一条看完可关在〔' + toWs + '〕存在同名标签「' + title + '」' + back + '，请从侧栏点开'
+        ? '下一条看后可关在〔' + toWs + '〕存在同名标签「' + title + '」' + back + '，请从侧栏点开'
         : '未能切到〔' + toWs + '〕的「' + title + '」' + back;
       return send({ mode: 'failed', message });
     } finally {

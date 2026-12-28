@@ -390,6 +390,7 @@ button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:va
 .is-closed .task-actions .zm-btn:not(.pri):hover{color:var(--ink)}
 .is-closed .drawer-info{overflow-wrap:anywhere}
 .open-spinner{animation:opening 850ms linear infinite}
+.ico.group-icon.ai-spinner{stroke-width:2.1;animation:opening 1.2s steps(8,end) infinite}
 @keyframes opening{to{transform:rotate(360deg)}}
 .is-closed .zm-btn.pri:disabled{opacity:1;color:var(--on-prominent);cursor:progress}
 [data-zx-list="review-blank"] .task-line2{gap:6px;font-size:11.5px}
@@ -409,7 +410,7 @@ button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:va
 .custom-input-row{display:flex;align-items:center;gap:6px}
 .custom-input-row input{height:28px;font-size:12px;padding:0 10px}
 
-/* 看完可关行（正在阅读高亮 + 看完切走自动进历史） */
+/* 看后可关行（正在阅读高亮 + 看完切走自动进历史） */
 .result-row{
   position:relative;padding:8px 10px 9px 13px;display:flex;flex-direction:column;gap:3px;
   border-bottom:1px solid var(--hair);cursor:pointer;transition:background var(--ease);
@@ -828,7 +829,7 @@ const I = {
   glanceGroup: '<svg class="ico xs group-icon" style="color:var(--warn)" viewBox="0 0 24 24" aria-hidden="true"><path d="M1.5 12Q5.5 4.5 12 4.5T22.5 12Q18.5 19.5 12 19.5T1.5 12Z"/><circle cx="12" cy="12" r="3.2"/></svg>',
   reviewGroup: '<svg class="ico xs group-icon" style="color:var(--ok)" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m7.5 12.1 3 3.1 6.3-6.4"/></svg>',
   waitGroup: '<svg class="ico xs group-icon" style="color:var(--muted)" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8.5" cy="6.8" r="3.8"/><path d="M2 19.5c.3-3.5 3-5.8 6.5-5.8h1"/><circle cx="16.8" cy="16.5" r="5.2"/><path d="M16.8 14v2.7l1.8 1"/></svg>',
-  aiGroup: '<svg class="ico xs group-icon" style="color:var(--muted)" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.5 12A9.5 9.5 0 1 1 12 2.5"/><path d="M16.5 3.6l.1.1m3.4 3.1.1.2"/></svg>',
+  aiGroup: '<svg class="ico xs group-icon ai-spinner" style="color:var(--muted)" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="2.4" x2="12" y2="6.2" opacity="1"/><line x1="18.8" y1="5.2" x2="16.1" y2="7.9" opacity=".84"/><line x1="21.6" y1="12" x2="17.8" y2="12" opacity=".68"/><line x1="18.8" y1="18.8" x2="16.1" y2="16.1" opacity=".54"/><line x1="12" y1="21.6" x2="12" y2="17.8" opacity=".42"/><line x1="5.2" y1="18.8" x2="7.9" y2="16.1" opacity=".32"/><line x1="2.4" y1="12" x2="6.2" y2="12" opacity=".24"/><line x1="5.2" y1="5.2" x2="7.9" y2="7.9" opacity=".16"/></svg>',
   deferGroup: '<svg class="ico xs group-icon" style="color:var(--muted)" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.2 8.5v7m5.6-7v7"/></svg>',
   keptGroup: '<svg class="ico xs group-icon" style="color:var(--muted)" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="17" rx="2.5"/><path d="M2.5 8.5h19M8 14l2.8 2.8 5.4-5.3"/></svg>',
   dot: '<svg class="status-dot" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4"/></svg>',
@@ -1551,14 +1552,14 @@ function renderNowSections(meList, toReviewList){
     </div>`;
   }
 
-  // 3. 看完可关与新开空页共用折叠入口。
+  // 3. 看后可关与新开空页共用折叠入口。
   const realReview = toReviewList.filter(t => !t.isBlank);
   const blankReview = toReviewList.filter(t => t.isBlank);
   let reviewSummary = '';
   if (realReview.length) {
     reviewSummary = blankReview.length
-      ? `另有 ${realReview.length} 条看完可关、${blankReview.length} 个未发言空页`
-      : `另有 ${realReview.length} 条看完可关，可以有空逐条查看`;
+      ? `另有 ${realReview.length} 条看后可关、${blankReview.length} 个未发言空页`
+      : `另有 ${realReview.length} 条看后可关，可以有空逐条查看`;
   } else if (blankReview.length) {
     reviewSummary = `另有 ${blankReview.length} 个新开未发言标签，可展开切过去直接关闭`;
   }
@@ -1582,7 +1583,7 @@ function renderNowSections(meList, toReviewList){
     </div>` : '';
     reviewHtml += `<div class="inline-fold" data-zx-block="review">
       <button type="button" class="inline-fold-head" aria-expanded="${isOpen}" title="AI 明说没有下一步，或是未发言的空页，看过即可关。" onclick="toggleFold('review')">
-        <span class="inline-fold-l">${I.reviewGroup}<span>看完可关</span><span class="zx-sec-cnt">${toReviewList.length}</span></span>
+        <span class="inline-fold-l">${I.reviewGroup}<span>看后可关</span><span class="zx-sec-cnt">${toReviewList.length}</span></span>
         <span class="inline-fold-r">${readingBadge}${blankBadge}<span class="${isOpen?'chev rot':'chev'}" style="display:inline-flex">${I.chev}</span></span>
       </button>
       ${reviewBody}
@@ -3071,7 +3072,7 @@ function makeUndoSettleOpt(snapshot, { closedTab, keepClosing = false }){
       });
       if (restored?.ok) {
         flashMoved(snapshot.id);
-        const baseMsg = keepClosing ? '已撤销完结，放回看完可关' : '已撤销完结，放回待处理';
+        const baseMsg = keepClosing ? '已撤销完结，放回看后可关' : '已撤销完结，放回待处理';
         if (restored.tabStillClosed) {
           toast(`${baseMsg}（标签仍收起）`, { label: '重新打开', onClick: () => doExplicitReopen(snapshot) });
         } else {
@@ -3109,19 +3110,19 @@ function formatReviewAdvanceMsg(adv){
   if (adv.mode === 'failed') return adv.message;
   const name = String(adv.targetTitle || '');
   const short = name.length > 24 ? name.slice(0, 24) + '…' : name;
-  if (adv.mode === 'top_me') return '看完可关已清空 · 已切到待我处理首条「' + short + '」';
+  if (adv.mode === 'top_me') return '看后可关已清空 · 已切到待我处理首条「' + short + '」';
   if (adv.mode === 'protected_me_closed') return '刚切到待我处理「' + short + '」就被关了';
   if (adv.mode === 'next') {
     const closed = adv.closedSnapshot?.isBlank ? '已关空页' : '已完结';
-    const destination = adv.switchedWs ? `已切至〔${adv.targetWs}〕下一条看完可关` : '下一条看完可关';
+    const destination = adv.switchedWs ? `已切至〔${adv.targetWs}〕下一条看后可关` : '下一条看后可关';
     return `${closed} · ${destination}（剩 ${adv.remaining} 条）`;
   }
   if (adv.mode === 'origin') {
     const shortTitle = short;
-    return `看完可关已清空 · ${shortTitle ? `已回到「${shortTitle}」` : '已回到原页面'}`;
+    return `看后可关已清空 · ${shortTitle ? `已回到「${shortTitle}」` : '已回到原页面'}`;
   }
   if (adv.mode === 'brake') return '关页过快，已停自动续切';
-  return `看完可关已全部过完${adv.hiddenClosedCount ? `（另有 ${adv.hiddenClosedCount} 条未开页）` : ''}`;
+  return `看后可关已全部过完${adv.hiddenClosedCount ? `（另有 ${adv.hiddenClosedCount} 条未开页）` : ''}`;
 }
 
 function showReviewAdvance(adv, undoOpt){
