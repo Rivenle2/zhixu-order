@@ -28,6 +28,7 @@ import {
 } from './order_policy.mjs';
 import {
   cleanMd,
+  hasWorkingBackground,
   isNoNextStep,
   isUserIntentValid,
   LIVE_PHASE,
@@ -2080,6 +2081,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       seg: decision.seg,
       phase: decision.phase,
       phaseReason: decision.reason,
+      hasWorkingBackground: hasWorkingBackground(decision.holds),
       pendingCardKind: decision.pendingCardKind,
       pendingCardCount: decision.pendingCardCount,
       unverifiedWait: decision.unverifiedWait,

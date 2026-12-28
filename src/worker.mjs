@@ -29,6 +29,7 @@ import {
   withUserLock,
 } from './board.mjs';
 import { createOrcaDbPaths, extractSessionHintsFromHtmlUrl, extractSessionIdFromTabId, OrcaNativeStore, partitionStructuredChatsByOpenTabs } from './orca_store.mjs';
+import { LIVE_PHASE } from './state_machine.mjs';
 import { createHtmlTabAutoCloser } from './html_tab_cleanup.mjs';
 import { startFocusBridge } from './focus_bridge.mjs';
 
@@ -2868,7 +2869,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   /**
    * 「推迟 / 有空再说」与「移入等别人回」共用的单一管道（底座加固 12-24）：
-   * 1. 先拒：AI 正在跑或有待答卡片时状态机会压过手动意图，直接说明原因，绝不写入后弹假成功；
+   * 1. 先拒：正在执行的前台或后台任务、真实待答卡片各按实际原因提示。未来的定时唤醒不拦移动；
    * 2. 先记账：互斥写入个人意图（同把跨语言锁），再安全关标签，关标签窗口期不丢态；
    * 3. 关成后补记 closedTab（按本次写入时间戳核对，不覆盖更新的操作）；
    * 4. 读回本轮快照核对真落进目标分组才报成功，没落进就如实返回失败。
@@ -2877,11 +2878,12 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const key = String(input.id || '');
     if (!key) return { ok: false, reason: 'missing_id', message: '缺少会话编号' };
     const task = (lastSnapshot?.tasks || []).find((x) => x.id === key);
-    if (task?.phase === 'running') {
-      return { ok: false, reason: 'blocked_running', message: 'AI 正在跑，跑完再挪' };
-    }
-    if (task?.phase === 'held' || task?.pendingCardCount > 0) {
+    if (task?.phase === LIVE_PHASE.ASK || task?.pendingCardCount > 0) {
       return { ok: false, reason: 'blocked_card', message: '有待答的卡片，先处理卡片再挪' };
+    }
+    if (task?.phase === LIVE_PHASE.RUNNING
+        || (task?.phase === LIVE_PHASE.HELD && task.hasWorkingBackground !== false)) {
+      return { ok: false, reason: 'blocked_running', message: 'AI 正在跑，跑完再挪' };
     }
     const sid = String(input.sessionId || task?.sessionId || (key.startsWith('orca_') ? key.slice(5) : ''));
     const title = String(input.title || task?.title || '');
