@@ -230,13 +230,22 @@ export function resolveHandoff(parsed, ctx = {}) {
   const isManualWait = Boolean(ctx.isManualWait);
   const activeWorkerCount = Number(ctx.activeWorkerCount) || 0;
 
-  // 第 1 格：明写交给他的（话术没发、首行待他、末行要他做）→ 等我（后台还在跑也一样）
-  if (unsent || head === 'me' || tail === 'asked') {
+  // 第 1 格：明写交给他的（首行待他、末行要他做）→ 等我（后台还在跑也一样）
+  if (head === 'me' || tail === 'asked') {
     return {
       seg: 'me',
-      reason: unsent ? '话术还没发出' : (head === 'me' ? '首行写待我处理' : '末行写要我动手'),
+      reason: head === 'me' ? '首行写待我处理' : '末行写要我动手',
       unverifiedWait: false,
     };
+  }
+  // 未发话术让位给第 3 或第 7 格的实际后台工作。
+  const activeBg = head !== 'ext' && hasWorkingBackground(holds) && (
+    tail === 'task'
+    || (!parsed?.explicitDone && tail !== 'none' && tail !== 'waiting'
+      && waits.length === 0 && !isManualWait && (head !== 'done' || activeWorkerCount > 0))
+  );
+  if (unsent && !activeBg) {
+    return { seg: 'me', reason: '话术还没发出', unverifiedWait: false };
   }
   // 第 2 格：首行写等某某回复 → 等别人回
   if (head === 'ext') {

@@ -121,6 +121,39 @@ test('侧栏转义更新文案，点击后立即隐藏且调用持久化入口',
   assert.deepEqual(calls, [['zhixu.dismiss_update_notice', currentVersion]]);
 });
 
+test('更新卡仅头部切换详情，箭头随展开状态更新并恢复焦点，无明细时只保留确认', () => {
+  const panel = fs.readFileSync(new URL('../src/panel.html', import.meta.url), 'utf8');
+  const take = (start, end) => panel.slice(panel.indexOf(start), panel.indexOf(end));
+  const notice = { version: 'v1.4.34', headline: '新功能', highlights: ['说明'] };
+  const focused = [];
+  const { renderUpdateNotice, toggleUpdateNotice } = runInNewContext(
+    take('function esc(', 'function flashMoved(') + take('let expandedUpdateVersion', 'function renderNowSections(')
+      + '\n({ renderUpdateNotice, toggleUpdateNotice })',
+    {
+      board: { updateNotice: notice }, render() {},
+      document: { getElementById: id => ({ focus: opts => focused.push([id, opts.preventScroll]) }) },
+    },
+  );
+  const collapsed = renderUpdateNotice(notice);
+  assert.match(collapsed, /class="update-main" onclick="toggleUpdateNotice\(event\)"/);
+  assert.match(collapsed, /class="update-version">v1\.4\.34</);
+  assert.match(collapsed, /class="task-exp-btn" aria-expanded="false" aria-label="展开更新详情" title="展开更新详情"/);
+  assert.doesNotMatch(collapsed, /update-details|>展开<|>收起</);
+  toggleUpdateNotice({ target: { closest: selector => selector === '#update-toggle' } });
+  const expanded = renderUpdateNotice(notice);
+  assert.match(expanded, /class="task-exp-btn open" aria-expanded="true" aria-label="收起更新详情" title="收起更新详情"/);
+  assert.match(expanded, /class="update-headline"[^>]*>新功能<\/div>\s*<\/div>\s*<div class="update-details">/);
+  assert.doesNotMatch(expanded, /class="update-banner[^"]*" onclick/);
+  toggleUpdateNotice({ target: { closest: () => null } });
+  assert.equal(renderUpdateNotice(notice), collapsed);
+  assert.deepEqual(focused, [['update-toggle', true]]);
+
+  notice.highlights = [];
+  const plain = renderUpdateNotice(notice);
+  assert.doesNotMatch(plain, /toggleUpdateNotice|update-toggle|update-details/);
+  assert.match(plain, /onclick="dismissUpdateNotice\(event\)">知道了</);
+});
+
 test('识别安装内容目录，CLI 失败后可恢复并按内容标识查找', async () => {
   const dir = path.join(os.tmpdir(), 'lookup-content-fixture');
   const hash = 'a'.repeat(64);
