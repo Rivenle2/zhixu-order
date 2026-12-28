@@ -3,7 +3,7 @@ import { sameWorkspace } from './workspace_id.mjs';
  * Orca 本地状态库只读适配层（严格只读、增量序号追赶、结构自检与优雅降级）。
  *
  * 读取四个本机 WAL 数据库（绝不使用 immutable=1，不锁写）：
- * 1. agent-session-domain.db：原生结构化聊天标签页、回合状态、悬空问题卡/审批卡、后台 live_work、完整末条正文、上下文 token。
+ * 1. agent-session-domain.db：原生结构化聊天标签页、回合时间、悬空问题卡/审批卡、完整末条正文、上下文 token。
  * 2. profiles/local-default/profile-state.db：当前活跃工作区、同工作区当前选中标签页、已查看确认时间。
  * 3. orchestration.db：原生多智能体编排与在跑工作者（dispatch_contexts / worker_dispatches / runs / worker_presence / remote_dispatches）。
  * 4. agent-hooks/last-status.db：终端 Agent 状态钩子落库记录（与官方 agent.status.changed 互补）。
@@ -23,8 +23,8 @@ const PY_DAEMON_SCRIPT = path.resolve(__dirname, '../scripts/sqlite_ro_daemon.py
 const CHAT_REQUIRED_TABLES = {
   agent_session_tabs: ['tab_id', 'session_id', 'position'],
   agent_session_records: ['session_id', 'record_json'],
-  journal_chat_state: ['session_id', 'workspace_id', 'epoch', 'last_sequence', 'last_activity_at', 'derived_turn_item_id'],
-  journal_items: ['session_id', 'epoch', 'item_id', 'sequence', 'hidden', 'root', 'kind', 'lifecycle_state', 'live_work', 'assistant_prose', 'turn_marker', 'context_window', 'payload_json'],
+  journal_chat_state: ['session_id', 'workspace_id', 'epoch', 'last_sequence', 'last_activity_at'],
+  journal_items: ['session_id', 'epoch', 'item_id', 'sequence', 'root', 'kind', 'lifecycle_state', 'assistant_prose', 'turn_marker', 'context_window', 'payload_json'],
   journal_submission_attempts: ['session_id', 'submitted_at', 'accepted_sequence', 'current'],
 };
 
@@ -55,13 +55,31 @@ export function createOrcaDbPaths(homeDir = os.homedir()) {
   };
 }
 
-function directUserSubmitColumn(schema, sidColumn) {
-  if (!schema.hasSubmissionPayloadJson) return '0 AS last_direct_user_submit_at';
+// 回退只移除正文，提交尝试可能仍标着 current。只有本代仍可见的输入（含中途追加）才算。
+function submissionColumn(schema, sidColumn, direct = false) {
+  if (direct && !schema.hasSubmissionPayloadJson) return '0 AS last_direct_user_submit_at';
   const payload = "CASE WHEN json_valid(a.payload_json) THEN a.payload_json ELSE '{}' END";
-  return `(SELECT max(a.submitted_at) FROM journal_submission_attempts a
-    WHERE a.session_id = ${sidColumn} AND a.current = 1
+  const userFilter = direct ? `
       AND json_extract(${payload}, '$.origin') = 'client'
-      AND COALESCE(json_extract(${payload}, '$.source.kind'), 'user') != 'agent') AS last_direct_user_submit_at`;
+      AND COALESCE(json_extract(${payload}, '$.source.kind'), 'user') != 'agent'` : '';
+  const steer = schema.hasSteer ? ' OR (a.steer_turn_item_id IS NOT NULL AND ji.item_id = a.steer_turn_item_id)' : '';
+  const visible = schema.hasSubmissionItem ? `
+      AND EXISTS (SELECT 1 FROM journal_items ji
+        WHERE ji.session_id = a.session_id AND ji.epoch = ${schema.hasSubmissionEpoch ? 'a' : 's'}.epoch
+          AND ${schema.visibleItem} AND (ji.item_id = a.item_id${steer}))` : '';
+  return `(SELECT MAX(a.submitted_at) FROM journal_submission_attempts a
+    WHERE a.session_id = ${sidColumn} AND a.current = 1${schema.hasSubmissionEpoch ? ' AND a.epoch = s.epoch' : ''}
+      ${visible}${userFilter}) AS ${direct ? 'last_direct_user_submit_at' : 'last_submit_at'}`;
+}
+
+function journalColumns(schema, sidColumn) {
+  const visible = `ji.session_id = ${sidColumn} AND ji.epoch = s.epoch AND ${schema.visibleItem}`;
+  return `s.workspace_id, s.epoch, s.last_sequence, s.last_activity_at,
+    ${submissionColumn(schema, sidColumn)},
+    ${submissionColumn(schema, sidColumn, true)},
+    COALESCE((SELECT MAX(ji.sequence) FROM journal_items ji WHERE ${visible}), 0) AS effective_sequence,
+    (SELECT COUNT(*) FROM journal_items ji WHERE ${visible} AND ji.root = 1
+      AND ji.kind IN ('question', 'approval') AND ji.lifecycle_state = 'pending') AS pending_card_cnt`;
 }
 
 function safeJsonParse(str, fallback = null) {
@@ -474,6 +492,11 @@ export class OrcaNativeStore {
     if (res.ok) {
       try {
         const cols = await this.driver.all(this.paths.chatDb, 'PRAGMA table_info("journal_submission_attempts")');
+        const items = await this.driver.all(this.paths.chatDb, 'PRAGMA table_info("journal_items")');
+        res.visibleItem = items.some(({ name }) => name === 'hidden') ? 'ji.hidden = 0' : '1';
+        res.hasSteer = cols.some(({ name }) => name === 'steer_turn_item_id');
+        res.hasSubmissionEpoch = cols.some(({ name }) => name === 'epoch');
+        res.hasSubmissionItem = cols.some(({ name }) => name === 'item_id');
         res.hasSubmissionPayloadJson = cols.some(({ name }) => name === 'payload_json');
       } catch (err) {
         return { ok: false, reason: `chat_schema_probe_error:${err?.message || err}`, missing: [] };
@@ -735,7 +758,7 @@ export class OrcaNativeStore {
 
   /**
    * 增量追赶读取全部打开的 Orca 原生结构化聊天会话。
-   * 只有 last_sequence / epoch / derived_turn_item_id 变化或缓存缺失的会话才会查 journal_items。
+   * 缓存按原始序号、代次、悬卡数刷新。用户操作只比较仍可见的序号。
    */
   async readStructuredChats() {
     const schema = await this.ensureChatSchema();
@@ -752,28 +775,7 @@ export class OrcaNativeStore {
            t.position,
            r.record_json,
            r.adopted_native_id,
-           s.workspace_id,
-           s.epoch,
-           s.last_sequence,
-           s.last_activity_at,
-           s.derived_turn_item_id,
-           s.queue_latest_stop_json,
-           s.queue_manual_stop_json,
-           (SELECT max(a.submitted_at)
-              FROM journal_submission_attempts a
-             WHERE a.session_id = t.session_id AND a.current = 1) AS last_submit_at,
-           ${directUserSubmitColumn(schema, 't.session_id')},
-           (SELECT max(a.accepted_sequence)
-              FROM journal_submission_attempts a
-             WHERE a.session_id = t.session_id AND a.current = 1) AS last_submit_seq,
-           (SELECT count(*)
-              FROM journal_items ji
-             WHERE ji.session_id = t.session_id AND ji.epoch = s.epoch AND ji.hidden = 0 AND ji.root = 1
-               AND ji.kind IN ('question', 'approval') AND ji.lifecycle_state = 'pending') AS pending_card_cnt,
-           (SELECT count(*)
-              FROM journal_items ji
-             WHERE ji.session_id = t.session_id AND ji.epoch = s.epoch AND ji.hidden = 0
-               AND ji.live_work != 0) AS live_work_cnt
+           ${journalColumns(schema, 't.session_id')}
          FROM agent_session_tabs t
          LEFT JOIN agent_session_records r ON r.session_id = t.session_id
          LEFT JOIN journal_chat_state s ON s.session_id = t.session_id
@@ -794,21 +796,19 @@ export class OrcaNativeStore {
         const lastTurn = rec.lastTurn && typeof rec.lastTurn === 'object' ? rec.lastTurn : {};
         const epoch = String(row.epoch || '');
         const lastSequence = Number(row.last_sequence) || 0;
-        const derivedTurnItemId = row.derived_turn_item_id ? String(row.derived_turn_item_id) : '';
         const lastSubmitAtSec = normalizeSec(row.last_submit_at);
         const lastTurnAtSec = normalizeSec(lastTurn.at);
         const lastActivityAtSec = normalizeSec(row.last_activity_at);
 
         const pendingCardCnt = Number(row.pending_card_cnt) || 0;
-        const liveWorkCnt = Number(row.live_work_cnt) || 0;
-        const watermark = `${epoch}|${lastSequence}|${derivedTurnItemId}|${pendingCardCnt}|${liveWorkCnt}`;
+        const watermark = `${epoch}|${lastSequence}|${pendingCardCnt}`;
         let detail = null;
         const cached = this.sessionCache.get(sid);
         if (cached && cached.watermark === watermark) {
           detail = cached.detail;
           cacheHits += 1;
         } else {
-          detail = await this._readSessionJournalDetail(sid, epoch, derivedTurnItemId);
+          detail = await this._readSessionJournalDetail(sid, epoch, schema);
           this.sessionCache.set(sid, { watermark, detail });
           cacheMisses += 1;
         }
@@ -816,17 +816,13 @@ export class OrcaNativeStore {
         const provider = String(rec.provider || 'antigravity').toLowerCase();
         const worktreeId = String(rec.location?.workspaceId || row.workspace_id || '');
         const { title, providerTitle } = sessionTitles(rec);
-        const lastTurnState = String(lastTurn.state || '').toLowerCase();
-        const lastTurnOutcome = String(lastTurn.outcome || '').toLowerCase();
         const createdAtSec = normalizeSec(rec.createdAt);
-        const lastTurnSettledAtSec = lastTurnState === 'settled'
+        const lastTurnSettledAtSec = lastTurn.state === 'settled'
           ? lastTurnAtSec
           : Math.max(detail.lastCompletedTurnAtSec, 0);
 
         // 优先用 journal_items 里的完整正文；若尚未落盘则回退 lastTurn.reply
         const lastAssistantMessage = detail.lastAssistantMessage || String(lastTurn.reply || '');
-        const holds = [];
-        if (detail.liveWorkCount > 0) holds.push('后台任务');
 
         const paneKey = String(row.tab_id || `structured-agent-session-${sid}`);
 
@@ -846,8 +842,6 @@ export class OrcaNativeStore {
           title: title || '未命名会话',
           providerTitle,
           lastAssistantMessage,
-          lastTurnState,
-          lastTurnOutcome,
           createdAtSec,
           lastTurnAtSec,
           lastTurnSettledAtSec,
@@ -855,12 +849,9 @@ export class OrcaNativeStore {
           lastDirectUserSubmitAtSec: normalizeSec(row.last_direct_user_submit_at),
           lastActivityAtSec,
           lastSequence,
+          effectiveSequence: Number(row.effective_sequence) || 0,
           epoch,
-          hasOpenTurn: Boolean(derivedTurnItemId),
-          latestTurnLifecycle: detail.latestTurnLifecycle,
           pendingCards: detail.pendingCards,
-          liveWorkCount: detail.liveWorkCount,
-          holds,
           totalTokens: detail.totalTokens,
           windowTokens: detail.windowTokens,
           updatedAt: Math.max(lastActivityAtSec, lastTurnAtSec, lastSubmitAtSec) * 1000,
@@ -888,12 +879,10 @@ export class OrcaNativeStore {
     }
   }
 
-  async _readSessionJournalDetail(sessionId, epoch, derivedTurnItemId) {
+  async _readSessionJournalDetail(sessionId, epoch, schema) {
     if (!epoch) {
       return {
         pendingCards: [],
-        liveWorkCount: 0,
-        latestTurnLifecycle: '',
         lastCompletedTurnAtSec: 0,
         lastAssistantMessage: '',
         totalTokens: 0,
@@ -901,12 +890,12 @@ export class OrcaNativeStore {
       };
     }
 
-    const [pendingRows, liveWorkRows, turnRows, ctxRows, proseRows] = await Promise.all([
+    const [pendingRows, turnRows, ctxRows, proseRows] = await Promise.all([
       this.driver.all(
         this.paths.chatDb,
-        `SELECT item_id, kind, lifecycle_state, sequence, turn_item_id
-           FROM journal_items
-          WHERE session_id = ? AND epoch = ? AND hidden = 0 AND root = 1
+        `SELECT item_id, kind, sequence
+           FROM journal_items ji
+          WHERE session_id = ? AND epoch = ? AND ${schema.visibleItem} AND root = 1
             AND kind IN ('question', 'approval')
             AND lifecycle_state = 'pending'
           ORDER BY sequence DESC`,
@@ -914,25 +903,9 @@ export class OrcaNativeStore {
       ),
       this.driver.all(
         this.paths.chatDb,
-        `SELECT count(*) AS cnt
-           FROM journal_items
-          WHERE session_id = ? AND epoch = ? AND hidden = 0 AND live_work != 0`,
-        [sessionId, epoch],
-      ),
-      this.driver.all(
-        this.paths.chatDb,
-        `SELECT item_id, lifecycle_state, turn_completed_at, context_window, payload_json
-           FROM journal_items
-          WHERE session_id = ? AND epoch = ? AND hidden = 0 AND turn_marker = 1
-          ORDER BY sequence DESC, sequence_index DESC
-          LIMIT 2`,
-        [sessionId, epoch],
-      ),
-      this.driver.all(
-        this.paths.chatDb,
-        `SELECT payload_json
-           FROM journal_items
-          WHERE session_id = ? AND epoch = ? AND hidden = 0 AND context_window != 0
+        `SELECT turn_completed_at
+           FROM journal_items ji
+          WHERE session_id = ? AND epoch = ? AND ${schema.visibleItem} AND turn_marker = 1 AND turn_completed_at > 0
           ORDER BY sequence DESC, sequence_index DESC
           LIMIT 1`,
         [sessionId, epoch],
@@ -940,45 +913,33 @@ export class OrcaNativeStore {
       this.driver.all(
         this.paths.chatDb,
         `SELECT payload_json
-           FROM journal_items
-          WHERE session_id = ? AND epoch = ? AND hidden = 0 AND assistant_prose = 1
+           FROM journal_items ji
+          WHERE session_id = ? AND epoch = ? AND ${schema.visibleItem} AND context_window != 0
+          ORDER BY sequence DESC, sequence_index DESC
+          LIMIT 1`,
+        [sessionId, epoch],
+      ),
+      this.driver.all(
+        this.paths.chatDb,
+        `SELECT payload_json
+           FROM journal_items ji
+          WHERE session_id = ? AND epoch = ? AND ${schema.visibleItem} AND assistant_prose = 1
           ORDER BY sequence DESC, sequence_index DESC
           LIMIT 1`,
         [sessionId, epoch],
       ),
     ]);
 
-    // 只保留属于当前运行回合或全局有效的 pending 交互卡，避免已被丢弃的旧回合残留误触发
-    const pendingCards = [];
-    for (const r of pendingRows) {
-      const turnItemId = r.turn_item_id ? String(r.turn_item_id) : '';
-      if (derivedTurnItemId && turnItemId && turnItemId !== derivedTurnItemId) continue;
-      pendingCards.push({
-        itemId: String(r.item_id),
-        kind: String(r.kind),
-        sequence: Number(r.sequence) || 0,
-      });
-    }
-
-    const liveWorkCount = Number(liveWorkRows?.[0]?.cnt) || 0;
-    const latestTurn = turnRows?.[0] || null;
-    const latestTurnLifecycle = String(latestTurn?.lifecycle_state || '').toLowerCase();
-    let lastCompletedTurnAtSec = 0;
-    for (const tr of turnRows || []) {
-      if (tr?.lifecycle_state === 'completed' || tr?.turn_completed_at) {
-        const ts = normalizeSec(tr.turn_completed_at);
-        if (ts > lastCompletedTurnAtSec) lastCompletedTurnAtSec = ts;
-      }
-    }
-
-    const ctxPayload = (latestTurn?.context_window ? latestTurn.payload_json : null) || ctxRows?.[0]?.payload_json || '';
+    const pendingCards = pendingRows.map(r => ({
+      itemId: String(r.item_id), kind: String(r.kind), sequence: Number(r.sequence) || 0,
+    }));
+    const lastCompletedTurnAtSec = normalizeSec(turnRows[0]?.turn_completed_at);
+    const ctxPayload = ctxRows[0]?.payload_json || '';
     const { totalTokens, windowTokens } = extractContextUsage(ctxPayload);
     const lastAssistantMessage = proseRows?.[0]?.payload_json ? extractAssistantText(proseRows[0].payload_json) : '';
 
     return {
       pendingCards,
-      liveWorkCount,
-      latestTurnLifecycle,
       lastCompletedTurnAtSec,
       lastAssistantMessage,
       totalTokens,
@@ -1452,8 +1413,9 @@ export class OrcaNativeStore {
            r.session_id,
            r.record_json,
            r.adopted_native_id,
-           ${directUserSubmitColumn(schema, 'r.session_id')}
+           ${submissionColumn(schema, 'r.session_id', true)}
          FROM agent_session_records r
+         LEFT JOIN journal_chat_state s ON s.session_id = r.session_id
          LEFT JOIN agent_session_tabs t ON t.session_id = r.session_id
          LEFT JOIN agent_session_background b ON b.session_id = r.session_id
          WHERE t.session_id IS NULL AND b.session_id IS NULL
@@ -1522,24 +1484,7 @@ export class OrcaNativeStore {
            r.session_id,
            r.record_json,
            r.adopted_native_id,
-           s.workspace_id,
-           s.epoch,
-           s.last_sequence,
-           s.last_activity_at,
-           s.derived_turn_item_id,
-           (SELECT max(a.submitted_at)
-              FROM journal_submission_attempts a
-             WHERE a.session_id = r.session_id AND a.current = 1) AS last_submit_at,
-           ${directUserSubmitColumn(schema, 'r.session_id')},
-           (SELECT count(*)
-              FROM journal_items ji
-             WHERE ji.session_id = r.session_id AND ji.epoch = s.epoch AND ji.hidden = 0 AND ji.root = 1
-               AND ji.kind IN ('question', 'approval') AND ji.lifecycle_state = 'pending') AS pending_card_cnt,
-           (SELECT ji.payload_json
-              FROM journal_items ji
-             WHERE ji.session_id = r.session_id AND ji.epoch = s.epoch AND ji.hidden = 0 AND ji.assistant_prose = 1
-             ORDER BY ji.sequence DESC, ji.sequence_index DESC
-             LIMIT 1) AS last_prose_payload
+           ${journalColumns(schema, 'r.session_id')}
          FROM agent_session_records r
          LEFT JOIN journal_chat_state s ON s.session_id = r.session_id
          WHERE r.session_id IN (${placeholders})`,
@@ -1561,9 +1506,8 @@ export class OrcaNativeStore {
         const provider = String(rec.provider || 'antigravity').toLowerCase();
         const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
         const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
-        const lastTurnState = String(lastTurn.state || '').toLowerCase();
         // 优先用 journal_items 里的完整正文，避免 lastTurn.reply 200 字截断丢失末行「下一步：无」或「截止」
-        const fullAssistantMessage = row.last_prose_payload ? extractAssistantText(row.last_prose_payload) : '';
+        const detail = await this._readSessionJournalDetail(sid, row.epoch, schema);
         out.push({
           sessionId: sid,
           orcaSessionId: sid,
@@ -1575,16 +1519,15 @@ export class OrcaNativeStore {
           workspaceId: wsId,
           wsPath,
           isBot: isBotRecord(rec, wsPath),
-          lastAssistantMessage: fullAssistantMessage || String(lastTurn.reply || ''),
-          lastTurnState,
-          lastTurnOutcome: String(lastTurn.outcome || '').toLowerCase(),
+          ...detail,
+          lastAssistantMessage: detail.lastAssistantMessage || String(lastTurn.reply || ''),
           lastTurnAtSec,
-          lastTurnSettledAtSec: lastTurnState === 'settled' ? lastTurnAtSec : 0,
+          lastTurnSettledAtSec: lastTurn.state === 'settled' ? lastTurnAtSec : detail.lastCompletedTurnAtSec,
           lastSubmitAtSec,
           lastDirectUserSubmitAtSec: normalizeSec(row.last_direct_user_submit_at),
           lastActivityAtSec,
           lastSequence: Number(row.last_sequence) || 0,
-          hasOpenTurn: Boolean(row.derived_turn_item_id),
+          effectiveSequence: Number(row.effective_sequence) || 0,
           pendingCardCount: Number(row.pending_card_cnt) || 0,
           updatedAt: updatedMs,
         });
@@ -1610,24 +1553,7 @@ export class OrcaNativeStore {
            b.session_id,
            r.record_json,
            r.adopted_native_id,
-           s.workspace_id,
-           s.epoch,
-           s.last_sequence,
-           s.last_activity_at,
-           s.derived_turn_item_id,
-           (SELECT max(a.submitted_at)
-              FROM journal_submission_attempts a
-             WHERE a.session_id = b.session_id AND a.current = 1) AS last_submit_at,
-           ${directUserSubmitColumn(schema, 'b.session_id')},
-           (SELECT count(*)
-              FROM journal_items ji
-             WHERE ji.session_id = b.session_id AND ji.epoch = s.epoch AND ji.hidden = 0 AND ji.root = 1
-               AND ji.kind IN ('question', 'approval') AND ji.lifecycle_state = 'pending') AS pending_card_cnt,
-           (SELECT ji.payload_json
-              FROM journal_items ji
-             WHERE ji.session_id = b.session_id AND ji.epoch = s.epoch AND ji.hidden = 0 AND ji.assistant_prose = 1
-             ORDER BY ji.sequence DESC, ji.sequence_index DESC
-             LIMIT 1) AS last_prose_payload
+           ${journalColumns(schema, 'b.session_id')}
          FROM agent_session_background b
          LEFT JOIN agent_session_tabs t ON t.session_id = b.session_id
          LEFT JOIN agent_session_records r ON r.session_id = b.session_id
@@ -1653,16 +1579,14 @@ export class OrcaNativeStore {
         const lastSubmitAtSec = normalizeSec(row.last_submit_at);
         const lastActivityAtSec = normalizeSec(row.last_activity_at);
         const updatedMs = Math.max(Number(rec.updatedAt || 0) || 0, Number(lastTurn.at || 0) || 0, lastActivityAtSec * 1000, lastSubmitAtSec * 1000);
-        const hasOpenTurn = Boolean(row.derived_turn_item_id);
         const pendingCardCnt = Number(row.pending_card_cnt) || 0;
-        if (!hasOpenTurn && pendingCardCnt === 0 && (!updatedMs || updatedMs < cutoffMs)) continue;
+        if (pendingCardCnt === 0 && updatedMs < cutoffMs) continue;
         const wsId = String(rec.location?.workspaceId || row.workspace_id || '');
         const wsPath = sessionWsPath(wsId, rec);
         const provider = String(rec.provider || 'antigravity').toLowerCase();
         const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
         const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
-        const lastTurnState = String(lastTurn.state || '').toLowerCase();
-        const fullAssistantMessage = row.last_prose_payload ? extractAssistantText(row.last_prose_payload) : '';
+        const detail = await this._readSessionJournalDetail(sid, row.epoch, schema);
         out.push({
           sessionId: sid,
           orcaSessionId: sid,
@@ -1674,16 +1598,15 @@ export class OrcaNativeStore {
           workspaceId: wsId,
           wsPath,
           isBot: isBotRecord(rec, wsPath),
-          lastAssistantMessage: fullAssistantMessage || String(lastTurn.reply || ''),
-          lastTurnState,
-          lastTurnOutcome: String(lastTurn.outcome || '').toLowerCase(),
+          ...detail,
+          lastAssistantMessage: detail.lastAssistantMessage || String(lastTurn.reply || ''),
           lastTurnAtSec,
-          lastTurnSettledAtSec: lastTurnState === 'settled' ? lastTurnAtSec : 0,
+          lastTurnSettledAtSec: lastTurn.state === 'settled' ? lastTurnAtSec : detail.lastCompletedTurnAtSec,
           lastSubmitAtSec,
           lastDirectUserSubmitAtSec: normalizeSec(row.last_direct_user_submit_at),
           lastActivityAtSec,
           lastSequence: Number(row.last_sequence) || 0,
-          hasOpenTurn,
+          effectiveSequence: Number(row.effective_sequence) || 0,
           pendingCardCount: pendingCardCnt,
           updatedAt: updatedMs,
         });
@@ -1741,8 +1664,7 @@ export class OrcaNativeStore {
  * 用 Orca 界面真实标签栏（profile-state.db 的 tabGroups）过滤 agent_session_tabs 里的幽灵残留行：
  * - 当某工作区被重建或旧标签已关但 agent_session_tabs 未清理时，将其从活跃列表剥离并归入已关闭历史，
  *   防止已关标签页在知序侧栏里反复冒出或被误判为「标签仍在 / 可捞回」。
- * - 刚新建 15 秒内或仍有未结算回合的标签给予短暂宽限，避免双库落盘竞态闪烁；
- *   但若上一轮 profile-state.db 已确认该标签打开、本轮刚从界面标签栏消失，则明确视为已关，不再套用 15 秒宽限。
+ * - 仅对上一帧未挂载的新标签保留 3 秒缓冲。
  */
 export function partitionStructuredChatsByOpenTabs(chatSessions, profileFocus, nowSec = Date.now() / 1000, prevProfileOpenIds = null) {
   const list = Array.isArray(chatSessions) ? chatSessions : [];
@@ -1762,16 +1684,12 @@ export function partitionStructuredChatsByOpenTabs(chatSessions, profileFocus, n
     if (!sid) continue;
     const tabId = String(s.tabId || '').trim();
     const createdAtSec = Number(s.createdAtSec) || 0;
-    const lastActSec = Number(s.lastActivityAtSec) || 0;
     const wasOpenInPrevUi = Boolean(
       prevProfileOpenIds && (
         prevProfileOpenIds.has(sid) || (Boolean(tabId) && prevProfileOpenIds.has(tabId))
       ),
     );
-    const isFreshRace = !wasOpenInPrevUi && (
-      (createdAtSec > 0 && (nowSec - createdAtSec) < 15)
-      || (s.hasOpenTurn && lastActSec > 0 && (nowSec - lastActSec) < 15)
-    );
+    const isFreshRace = !wasOpenInPrevUi && createdAtSec > 0 && (nowSec - createdAtSec) < 3;
     const isOpenInUi = openSet.has(sid) || (Boolean(tabId) && openTabIdSet.has(tabId));
     if (isOpenInUi || isFreshRace) {
       const uiWsId = wsBySid[sid] || (tabId ? wsByTabId[tabId] : '');
@@ -1793,8 +1711,9 @@ export function partitionStructuredChatsByOpenTabs(chatSessions, profileFocus, n
         lastTurnAtSec: s.lastTurnAtSec,
         lastAssistantMessage: s.lastAssistantMessage,
         totalTokens: s.totalTokens,
-        hasOpenTurn: s.hasOpenTurn,
-        holds: s.holds,
+        lastSequence: s.lastSequence,
+        effectiveSequence: s.effectiveSequence,
+        pendingCards: s.pendingCards,
         pendingCardCount: s.pendingCards?.length || 0,
       });
     }

@@ -2,7 +2,7 @@
  * 知序单一状态裁决器（纯函数、零 I/O）。
  *
  * 与知序 Python 核心（lib/live.py + lib/segment.py）共用同一套「两问分开答」真理表：
- * 1. 先问现场（resolveLivePhase）：此刻有没有东西在推进（悬卡 > 报错中断 > 正在跑 > 后台任务 > 安静）。
+ * 1. 先问现场（resolveLivePhase）：此刻有没有东西在推进（悬卡 > 正在跑 > 报错中断 > 后台任务 > 安静）。
  * 2. 再问接手（resolveHandoff）：停下后球在谁手上（8 格优先级表，按首末行协议与等待账现算）。
  * 3. 用户意图（完成 / 放一放 / 转等别人回 / 已看过）绑定因果水位（序号 / 提交时刻 / 回合时刻），
  *    只被真实新对话事件推翻，绝不被元数据同步的 updatedAt 误复活。
@@ -154,8 +154,7 @@ export function hasWorkingBackground(holds) {
 
 /**
  * 第一问：此刻有没有东西在推进（现场相）。
- * 优先级严格与 lib/live.py 对齐：ASK > HALTED > RUNNING > HELD > QUIET。
- * 注意：Antigravity 等原生聊天弹问询卡时回合仍处于 open，所以 ASK 必须先于 RUNNING。
+ * 原生交互 > 前台运行 > 异常中止 > 后台任务 > 安静。
  */
 export function resolveLivePhase(facts = {}) {
   if (facts.sourceUnknown) {
@@ -171,12 +170,10 @@ export function resolveLivePhase(facts = {}) {
 
   const holds = Array.from(new Set((facts.holds || []).filter(Boolean)));
   const pendingCards = Array.isArray(facts.pendingCards) ? facts.pendingCards : [];
-  const terminalState = String(facts.terminalState || '').toLowerCase();
-  const stopSignal = facts.stopSignal && typeof facts.stopSignal === 'object' ? facts.stopSignal : null;
-  const lastTurnState = String(facts.lastTurnState || '').toLowerCase();
-  const lastTurnOutcome = String(facts.lastTurnOutcome || '').toLowerCase();
-  const latestTurnLifecycle = String(facts.latestTurnLifecycle || '').toLowerCase();
-
+  const nativeState = String(facts.nativeState || facts.terminalState || '').toLowerCase();
+  const mainAgentState = String(facts.mainAgentState || '').toLowerCase();
+  const outcome = String(facts.mainAgentOutcome || '').toLowerCase();
+  const stopSignal = facts.kind === 'chat' || facts.source === 'orca_db' ? null : facts.stopSignal;
   const submitAtSec = Number(facts.lastSubmitAtSec) || 0;
   const settledAtSec = Number(facts.lastTurnSettledAtSec) || 0;
   const turnAnchorSec = Math.max(submitAtSec, settledAtSec);
@@ -184,9 +181,8 @@ export function resolveLivePhase(facts = {}) {
   // 1. 悬卡 / 审批（按每张卡片独立身份计数）
   const hasStopPerm = stopSignal?.kind === 'permission'
     && (turnAnchorSec <= 0 || (Number(stopSignal.at) || 0) >= turnAnchorSec - 2);
-  const hasTerminalAsk = ['blocked', 'waiting', 'permission'].includes(terminalState);
-  if (pendingCards.length > 0 || hasTerminalAsk || hasStopPerm) {
-    const firstKind = pendingCards[0]?.kind || (hasStopPerm ? 'approval' : 'question');
+  if (['blocked', 'waiting', 'permission'].includes(nativeState) || hasStopPerm) {
+    const firstKind = nativeState === 'blocked' || nativeState === 'permission' || hasStopPerm ? 'approval' : 'question';
     const kindLabel = firstKind === 'approval' ? '待批权限' : '待答问题卡';
     return {
       phase: LIVE_PHASE.ASK,
@@ -198,81 +194,28 @@ export function resolveLivePhase(facts = {}) {
     };
   }
 
-  // 2. 正在运行（已提交未出字 / 回合 open / 终端 working）
-  //    注意：先判断是否有新一轮已经开始（比如中断/报错之后用户重新发了消息），
-  //    若有新提交或新回合 open，不应被上一轮的 interrupted/failure 盖住！
-  const hasPendingSubmission = submitAtSec > 0 && submitAtSec > settledAtSec + 0.5;
-  const isTurnRunning = Boolean(
-    facts.hasOpenTurn
-    || lastTurnState === 'open'
-    || latestTurnLifecycle === 'running'
-    || terminalState === 'working'
-    || hasPendingSubmission
-  );
+  const base = { zap: false, holds, pendingCardKind: '', pendingCardCount: 0 };
+  if (nativeState === 'working' && mainAgentState !== 'done') {
+    return { ...base, phase: LIVE_PHASE.RUNNING, reason: '回合进行中' };
+  }
 
-  // 仅当回合不是正在跑时，检查是否异常中止（报错、取消、打断）
   const stopSigNewerThanTurn = Boolean(
     stopSignal
     && ['failure', 'interrupt'].includes(stopSignal.kind)
     && (Number(stopSignal.at) || 0) >= turnAnchorSec - 2
   );
-  const turnHalted = Boolean(
-    !isTurnRunning && (
-      HALTED_OUTCOMES.has(lastTurnOutcome)
-      || latestTurnLifecycle === 'interrupted'
-      || stopSigNewerThanTurn
-    )
-  );
-
-  if (turnHalted) {
-    let reason = '回合中断或出错';
-    if (lastTurnOutcome === 'cancellation' || latestTurnLifecycle === 'interrupted' || stopSignal?.kind === 'interrupt') {
-      reason = '已手动停止或中断';
-    } else if (lastTurnOutcome === 'failure' || stopSignal?.kind === 'failure') {
-      reason = '执行出错，需要查看';
-    }
-    return {
-      phase: LIVE_PHASE.HALTED,
-      zap: false,
-      holds,
-      pendingCardKind: '',
-      pendingCardCount: 0,
-      reason,
-    };
+  if (((mainAgentState === 'done' || nativeState === 'done') && HALTED_OUTCOMES.has(outcome)) || stopSigNewerThanTurn) {
+    const stopped = ['interruption', 'cancellation'].includes(outcome) || (stopSigNewerThanTurn && stopSignal.kind === 'interrupt');
+    return { ...base, phase: LIVE_PHASE.HALTED, reason: stopped ? '已手动停止或中断' : '执行出错，需要查看' };
   }
 
-  if (isTurnRunning) {
-    const waitingFirstToken = hasPendingSubmission && !facts.hasOpenTurn && lastTurnState !== 'open';
-    return {
-      phase: LIVE_PHASE.RUNNING,
-      zap: false,
-      holds,
-      pendingCardKind: '',
-      pendingCardCount: 0,
-      reason: waitingFirstToken ? '已发送，等待响应' : '回合进行中',
-    };
+  if (nativeState === 'working' && mainAgentState === 'done' && !hasWorkingBackground(holds)) {
+    holds.push('后台任务');
   }
-
-  // 4. 前台停了，后台还有活（live_work / 定时唤醒 / 未结束子代理）
-  if (holds.length > 0) {
-    return {
-      phase: LIVE_PHASE.HELD,
-      zap: false,
-      holds,
-      pendingCardKind: '',
-      pendingCardCount: 0,
-      reason: `后台还活着：${holds.join('、')}`,
-    };
+  if (holds.length) {
+    return { ...base, phase: LIVE_PHASE.HELD, reason: `后台还活着：${holds.join('、')}` };
   }
-
-  return {
-    phase: LIVE_PHASE.QUIET,
-    zap: false,
-    holds: [],
-    pendingCardKind: '',
-    pendingCardCount: 0,
-    reason: '已停下',
-  };
+  return { ...base, phase: LIVE_PHASE.QUIET, reason: '已停下' };
 }
 
 /**
@@ -349,11 +292,8 @@ export function isUserIntentValid(rec, facts, { kind = 'generic', nowSec = Date.
     if (untilTs > 0 && nowSec >= untilTs) return false;
   }
 
-  const liveActive = Boolean(
-    facts?.hasOpenTurn
-    || String(facts?.lastTurnState || '').toLowerCase() === 'open'
-    || (Array.isArray(facts?.pendingCards) && facts.pendingCards.length > 0)
-    || ['working', 'blocked', 'waiting', 'permission'].includes(String(facts?.terminalState || '').toLowerCase())
+  const liveActive = ['working', 'blocked', 'waiting', 'permission'].includes(
+    String(facts?.nativeState || facts?.terminalState || '').toLowerCase(),
   );
 
   // 对于 完成 / 放一放 / 手动等别人回：只要新一轮已经开工或弹卡，意图自动让位给真实进展

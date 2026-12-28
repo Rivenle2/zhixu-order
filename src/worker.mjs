@@ -1,3 +1,6 @@
+import {
+  createLiveStatusRegistry, detectBidirectionalWorkspaceMismatches, enrichChatWithLiveStatus, extractStructuredSid,
+} from './live_status_registry.mjs';
 import { createInterface } from 'node:readline';
 import { createWorkspaceRegistry, normalizeWorkspacePath, sameWorkspace, toHostWorkspaceId } from './workspace_id.mjs';
 import { execFile, spawn } from 'node:child_process';
@@ -307,76 +310,20 @@ export function pickTabIndexShortcut(profileFocus, sid, tabId = '') {
   return idx + 1;
 }
 
-const cliMessageCache = new Map();
-
-async function enrichLastMessageCli(ag) {
-  const sid = String(ag?.orcaSessionId || '');
-  const updated = Number(ag?.updatedAt || 0);
-  const raw = String(ag?.lastAssistantMessage || '');
-  if (!sid || ag?.state === 'working' || (raw.length > 0 && raw.length < 195 && raw.includes('下一步'))) {
-    return ag;
-  }
-  const cached = cliMessageCache.get(sid);
-  if (cached && cached.updated === updated) {
-    return { ...ag, lastAssistantMessage: cached.text || raw };
-  }
-  const res = await execFileAsync(ORCA_BIN, ['agent', 'read', `orca_session_id:${sid}`, '--json'], { timeout: 8000 });
+export async function readWorktreePsViaCli() {
+  const res = await execFileAsync(ORCA_BIN, ['worktree', 'ps', '--environment', 'local', '--limit', '500', '--json'], { timeout: 8000 });
   if (res.ok) {
     try {
-      const parsed = JSON.parse(res.stdout || '{}');
-      const r = parsed?.result || parsed;
-      let text = String(r?.text || r?.lastAssistantMessage || r?.message || '').trim();
-      if (!text && Array.isArray(r?.entries)) {
-        for (let i = r.entries.length - 1; i >= 0; i -= 1) {
-          const e = r.entries[i];
-          if (e && e.kind === 'message' && e.role === 'assistant' && e.text) {
-            text = String(e.text).trim();
-            break;
-          }
-        }
-      }
-      if (text) {
-        cliMessageCache.set(sid, { updated, text });
-        return { ...ag, lastAssistantMessage: text };
+      const parsed = JSON.parse(res.stdout);
+      const result = parsed?.result ?? parsed;
+      if (parsed?.ok !== false && !result?.truncated && Array.isArray(result?.worktrees)
+          && result.worktrees.every(ws => ws && (!ws.agents || Array.isArray(ws.agents)))) {
+        return { ok: true, worktrees: result.worktrees };
       }
     } catch {}
   }
-  return ag;
-}
-
-/**
- * 降级或对账通道：仅在只读库不可用或与官方工作区状态出现差异时调用。
- */
-async function readOrcaAgentsViaCli() {
-  const res = await execFileAsync(ORCA_BIN, ['agent', 'list', '--json'], { timeout: 10000 });
-  if (!res.ok) return [];
-  try {
-    const parsed = JSON.parse(res.stdout || '{}');
-    const list = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.result?.agents)
-        ? parsed.result.agents
-        : Array.isArray(parsed?.agents)
-          ? parsed.agents
-          : [];
-    const enriched = await Promise.all(list.map(enrichLastMessageCli));
-    return enriched.map((a) => ({ ...a, source: 'cli_fallback' }));
-  } catch {
-    return [];
-  }
-}
-
-async function readActiveWorktreeIdViaCli() {
-  const res = await execFileAsync(ORCA_BIN, ['worktree', 'ps', '--json'], { timeout: 6000 });
-  if (!res.ok) return '';
-  try {
-    const parsed = JSON.parse(res.stdout || '{}');
-    const wts = parsed?.result?.worktrees || [];
-    const active = wts.find((w) => w && w.isActive);
-    return active ? String(active.worktreeId || '') : '';
-  } catch {
-    return '';
-  }
+  // 失败和截断不能当作空快照清除已有事件。
+  return { ok: false, worktrees: [] };
 }
 
 async function readRecentClosedHits() {
@@ -502,12 +449,6 @@ export async function pruneClosedTerminals(terminalByPane, workspaces, focusedCo
   return removed;
 }
 
-function extractStructuredSid(paneKey) {
-  const s = String(paneKey || '').trim();
-  if (!s.startsWith('structured-agent-session-')) return '';
-  return s.slice('structured-agent-session-'.length).split(':')[0] || '';
-}
-
 /**
  * 将原生聊天只读库记录与终端 Agent 实时状态合并为统一输入列表（按 orcaSessionId、nativeId 与 structured paneKey 严格去重，绝不生成幽灵「终端会话」）。
  */
@@ -519,7 +460,7 @@ export function mergeLiveAgents(chatSessions, terminalByPane, hostAgentsList) {
   }
 
   // 合并来自 agent.status.changed 与 agents.list 的记录：
-  // 1. structured-agent-session-* 或无 terminalId 的属于原生结构化聊天，已由 orca_db 精确覆盖，不重复建条目；
+  // 1. structured-agent-session-* 或无 terminalId 的属于原生结构化聊天，由原生事件与聊天记录合并，不重复建条目；
   // 2. 拥有真实 terminalId 的终端窗格一律按 terminalId 独立保留并去重（即使用户在终端里 resume 了与聊天同 nativeId 的会话，也能看到终端里的审批/运行态）。
   const terminalByTid = new Map();
   for (const ev of (terminalByPane ? terminalByPane.values() : [])) {
@@ -540,6 +481,9 @@ export function mergeLiveAgents(chatSessions, terminalByPane, hostAgentsList) {
       source: 'host_agents_list',
       agent: String(ha.agent || 'codex'),
       state: String(ha.state || 'done'),
+      mainAgentState: ha.mainAgent?.state || ha.state,
+      mainAgentOutcome: ha.mainAgent?.outcome || '',
+      nativeStateStartedAtSec: (Number(ha.mainAgent?.stateStartedAt || ha.stateStartedAt) || 0) / 1000,
       worktreeId: String(ha.workspaceId || ''),
       paneKey: tid,
       terminalId: tid,
@@ -552,51 +496,6 @@ export function mergeLiveAgents(chatSessions, terminalByPane, hostAgentsList) {
     bySid.set(tc.orcaSessionId, tc);
   }
   return Array.from(bySid.values());
-}
-
-/**
- * 用 Orca 官方 workspace.list({ includeStatus: true }) 交叉核对我们的计算结果：
- * 若官方报告某工作区为 working/permission，而我们算出的该工作区下全部会话都处于 quiet/done，说明存在漏报信号。
- */
-function canonicalWsPath(wsId, wsById) {
-  return normalizeWorkspacePath(wsId, wsById?.get?.(wsId)?.path);
-}
-
-function detectWorkspaceMismatches(workspaces, tasks) {
-  const mismatches = [];
-  if (!Array.isArray(workspaces) || workspaces.length === 0) return mismatches;
-  const wsById = new Map();
-  for (const ws of workspaces) {
-    if (ws?.id) wsById.set(String(ws.id), ws);
-  }
-  const tasksByKey = new Map();
-  for (const t of tasks || []) {
-    if (!t.workspaceId) continue;
-    const keys = [String(t.workspaceId)];
-    const p = canonicalWsPath(t.workspaceId, wsById);
-    if (p) keys.push(`path:${p}`);
-    for (const k of keys) {
-      if (!tasksByKey.has(k)) tasksByKey.set(k, []);
-      tasksByKey.get(k).push(t);
-    }
-  }
-  for (const ws of workspaces) {
-    const st = String(ws?.status?.state || '').toLowerCase();
-    if (st !== 'working' && st !== 'permission') continue;
-    const p = ws?.path ? String(ws.path).replace(/\/+$/, '') : '';
-    const list = tasksByKey.get(String(ws.id)) || (p ? tasksByKey.get(`path:${p}`) : null) || [];
-    if (list.length === 0) continue;
-    const anyActive = list.some((t) => t.phase === 'running' || t.phase === 'ask' || t.phase === 'held' || t.seg === 'ai' || t.zap);
-    if (!anyActive) {
-      mismatches.push({
-        kind: 'workspace_status_mismatch',
-        workspaceId: ws.id,
-        officialState: st,
-        computedCount: list.length,
-      });
-    }
-  }
-  return mismatches;
 }
 
 const TAB_CLOSE_ALIGN_MAX_MS = 260;
@@ -1065,15 +964,18 @@ const WS_DELAYS = [15, 25, 40, 60, 80, 100, 120, 150, 180];
 const LIVE_FOCUS_POLL_MS = 220;
 const LIVE_FOCUS_TTL_MS = 6500;
 
-export function sanitizeJsonValue(value) {
-  if (Array.isArray(value)) return Array.from(value, sanitizeJsonValue);
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value)
-      .filter(([, entry]) => entry !== undefined)
-      .map(([key, entry]) => [key, sanitizeJsonValue(entry)]));
-  }
+export function sanitizeJsonValue(value, ancestors = new Set()) {
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  return value === undefined ? null : value;
+  if (!value || typeof value !== 'object' || ancestors.has(value)) return null;
+  ancestors.add(value);
+  const clean = Array.isArray(value)
+    ? Array.from(value, entry => sanitizeJsonValue(entry, ancestors))
+    : Object.fromEntries(Object.entries(value)
+      .filter(([, entry]) => entry !== undefined)
+      .map(([key, entry]) => [key, sanitizeJsonValue(entry, ancestors)]));
+  ancestors.delete(value);
+  return clean;
 }
 
 function tabTitleMatches(axTitle, title) {
@@ -1382,7 +1284,9 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
     const send = step => {
       const result = { ...step, verified, switchedWs, rolledBack, method: trace.method,
         usedFallback: trace.usedFallback, reason, hiddenClosedCount: plan.hiddenClosedCount || 0 };
-      if (emitStep && step.mode && isCurrent()) orca.panels.post('review.step', { ...result, closedSnapshot: plan.closedSnapshot });
+      if (emitStep && step.mode && isCurrent()) {
+        orca.panels.post('review.step', sanitizeJsonValue({ ...result, closedSnapshot: plan.closedSnapshot }));
+      }
       return result;
     };
     try {
@@ -1400,7 +1304,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
           await front();
           p = await guardedRead();
           ensureCurrent();
-          if (!matches(p)) {
+          if (context?.workspaceId || !matches(p)) {
             await open(hostId);
             switchedWs = true;
             refreshContainer = true;
@@ -1453,7 +1357,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
       const title = String(dest.title || '').slice(0, 24);
       const back = rolledBack ? '，已退回原工作区' : '';
       const message = reason === 'ambiguous_match'
-        ? '下一条待过目在〔' + toWs + '〕存在同名标签「' + title + '」' + back + '，请从侧栏点开'
+        ? '下一条看完可关在〔' + toWs + '〕存在同名标签「' + title + '」' + back + '，请从侧栏点开'
         : '未能切到〔' + toWs + '〕的「' + title + '」' + back;
       return send({ mode: 'failed', message });
     } finally {
@@ -1466,7 +1370,7 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
   };
 }
 
-export default function activate(orca) {
+export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   const tabAx = new TabAxDaemon();
   const runTabAx = tabAx.run.bind(tabAx);
   const handlePanel = (name, handler) => orca.panels.handle(name, async input =>
@@ -1577,7 +1481,7 @@ export default function activate(orca) {
     log: (line) => orca.log?.(line),
   });
   const ownClosedSids = new Map();
-  const settlingReviewSids = new Set();
+  const settlingReviewSids = new Map();
   let reviewFlow = createReviewFlowState();
   let reviewFoldOpen = false;
   const autoCloseWaitAttempts = new Map();
@@ -1593,7 +1497,30 @@ export default function activate(orca) {
   const notifiedMeetings = new Set();
   const notifyingIdeaKeys = new Set();
   const fsWatchers = [];
-  const terminalByPane = new Map();
+  const liveRegistry = createLiveStatusRegistry();
+  const terminalByPane = liveRegistry.getTerminalByPane();
+  let lastHydratedAt = 0;
+  let hydrationFailedAt = 0;
+  let hydrationRetry;
+  let manualHydrationRequested = false;
+
+  async function hydrateLiveRegistry(reason) {
+    if (hydrationFailedAt && Date.now() - hydrationFailedAt < liveRetryMs) return null;
+    const token = liveRegistry.beginHydration();
+    const res = await readWorktreePsViaCli();
+    clearTimeout(hydrationRetry);
+    if (!res.ok) {
+      hydrationFailedAt = Date.now();
+      orca.log?.(`zhixu-order worktree ps failed (${reason}), retry in ${liveRetryMs}ms`);
+      if (!disposed) hydrationRetry = setTimeout(() => void requestRefresh('live.retry'), liveRetryMs);
+      return null;
+    }
+    liveRegistry.applyWorktreePsSnapshot(res.worktrees, token);
+    lastHydratedAt = Date.now();
+    hydrationFailedAt = 0;
+    orca.log?.(`zhixu-order live hydrated (${reason}) at ${lastHydratedAt}, chats=${liveRegistry.getChatStatusMap().size}`);
+    return res.worktrees;
+  }
   const trailFingerprints = new Map();
 
   function bumpCloseCancel(key) {
@@ -1655,6 +1582,7 @@ export default function activate(orca) {
   }
 
   async function requestRefresh(reason = 'event', forcePost = false) {
+    if (reason === 'cmd.refresh') manualHydrationRequested = true;
     if (inFlight) {
       pendingRefresh = true;
       if (forcePost) pendingForcePost = true;
@@ -1679,8 +1607,10 @@ export default function activate(orca) {
   async function collectSnapshot(reason = 'event', forcePost = false) {
     const flowAtRead = reviewFlow;
     const contextEpochAtRead = liveAxEpoch;
-    // 热路径：全部走只读本地库与宿主进程内 IPC，零命令行子进程
-    const [chatRes, closedRes, bgRes, profileRes, orchWorkersRes, wsRes, histRes, ctxRes, hostAgentsRes] = await Promise.all([
+    const needHydration = !liveRegistry.isHydrated() || hydrationFailedAt || reason === 'init'
+      || reason === 'cmd.refresh' || manualHydrationRequested;
+    manualHydrationRequested = false;
+    const [chatRes, closedRes, bgRes, profileRes, orchWorkersRes, wsRes, histRes, ctxRes, hostAgentsRes, hydratedWorktrees] = await Promise.all([
       store.readStructuredChats(),
       store.readRecentClosedChats(ARCHIVE_WINDOW_SEC, 40),
       store.readBackgroundChats(ARCHIVE_WINDOW_SEC, 30),
@@ -1698,6 +1628,7 @@ export default function activate(orca) {
       orca.host.has('agents.list')
         ? orca.host.call('agents.list').catch(() => ({ agents: [] }))
         : Promise.resolve({ agents: [] }),
+      needHydration ? hydrateLiveRegistry(reason) : null,
     ]);
 
     if (chatRes.ok === false || profileRes.ok === false) hasHealthyOpenBaseline = false;
@@ -1725,6 +1656,7 @@ export default function activate(orca) {
     const nowMs = Date.now();
     const nowSecNow = nowMs / 1000;
 
+    let worktrees = hydratedWorktrees;
     if (chatRes.ok) {
       const { openSessions, orphanedClosed } = partitionStructuredChatsByOpenTabs(
         chatRes.sessions,
@@ -1742,18 +1674,21 @@ export default function activate(orca) {
         reason: chatRes.reason || 'chat_db_unavailable',
         driver: store.driver.kind || 'unknown',
       };
-      const [cliAgents, cliActiveWs] = await Promise.all([
-        readOrcaAgentsViaCli(),
-        activeWorktreeId ? Promise.resolve(activeWorktreeId) : readActiveWorktreeIdViaCli(),
-      ]);
-      liveAgents = mergeLiveAgents(cliAgents, terminalByPane, hostAgents);
-      if (!activeWorktreeId && cliActiveWs) activeWorktreeId = cliActiveWs;
+      worktrees ??= await hydrateLiveRegistry('chat_db_unavailable');
+      const fallback = (worktrees || []).flatMap(ws => (ws.agents || []).flatMap(ag => {
+        const sid = ag?.orcaSessionId || extractStructuredSid(ag?.paneKey);
+        return sid ? [{ ...ag, orcaSessionId: sid, kind: 'chat', source: 'cli_fallback',
+          title: ag.conversationName || ag.displayName || ag.taskTitle, agent: ag.agentType,
+          worktreeId: ws.worktreeId }] : [];
+      }));
+      liveAgents = mergeLiveAgents(fallback, terminalByPane, hostAgents);
       orca.log?.(`zhixu-order degraded to CLI fallback: ${sourceHealth.reason}`);
     }
 
+    if (!activeWorktreeId && !profileRes.ok && !worktrees) worktrees = await hydrateLiveRegistry('profile_unavailable');
+    if (!activeWorktreeId) activeWorktreeId = worktrees?.find(ws => ws.isActive)?.worktreeId || '';
     if (!profileRes.ok && !sourceHealth.degraded) {
       // profile-state.db 降级不影响聊天运行态，但补一次活跃工作区查询并记健康提示
-      if (!activeWorktreeId) activeWorktreeId = await readActiveWorktreeIdViaCli();
       sourceHealth = {
         mode: 'partial',
         degraded: Boolean(profileRes.degraded),
@@ -1891,6 +1826,9 @@ export default function activate(orca) {
     const deferredClosedChats = deferredClosedRes?.ok ? deferredClosedRes.sessions : [];
     const backgroundChats = bgRes?.ok ? bgRes.sessions : [];
 
+    const enrich = ag => ag.kind === 'chat' ? enrichChatWithLiveStatus(ag, liveRegistry) : ag;
+    const staticAgents = liveAgents;
+    liveAgents = staticAgents.map(enrich);
     liveFocusInputs = { profileFocus: profileRes, liveAgents };
     const hint = liveFocusHint;
     const profileFocus = applyLiveFocusOverride(profileRes, hint, { liveAgents, workspaceRegistry, nowMs });
@@ -1905,6 +1843,7 @@ export default function activate(orca) {
       workspaceProfile: profile,
       pluginSettings,
       liveAgents,
+      liveStatusBySid: liveRegistry.getChatStatusMap(),
       htmlLinkedSession,
       workspaces,
       historySessions: histRes?.sessions || [],
@@ -1920,48 +1859,46 @@ export default function activate(orca) {
       recentlyClosedSessionIds: Array.from(recentlyClosedSessionIds.keys()),
       sourceHealth,
     };
-    let snap = buildSnapshot(paths, snapInput);
-
-    // 官方宿主 API 交叉对账自检（仅当发现「官方说在忙、我们判安静」且距上次对账满 8 秒时触发一次公开 CLI 核实）
-    const mismatches = detectWorkspaceMismatches(workspaces, snap.tasks);
-    if (mismatches.length > 0 && chatRes.ok && (nowMs - lastReconcileAt) > 8000) {
-      lastReconcileAt = nowMs;
-      orca.log?.(`zhixu-order workspace mismatch detected (${mismatches.length}), reconciling via official CLI`);
-      const cliAgents = await readOrcaAgentsViaCli();
-      if (cliAgents.length > 0) {
-        const cliBySid = new Map(cliAgents.map((a) => [String(a.orcaSessionId || ''), a]));
-        let patched = false;
-        const reconciledAgents = liveAgents.map((ag) => {
-          const ca = cliBySid.get(String(ag.orcaSessionId || ''));
-          if (!ca) return ag;
-          const cState = String(ca.state || '').toLowerCase();
-          if ((cState === 'working' || cState === 'blocked' || cState === 'waiting') && !ag.hasOpenTurn && ag.lastTurnState !== 'open') {
-            patched = true;
-            return {
-              ...ag,
-              state: cState,
-              lastTurnState: cState === 'working' ? 'open' : ag.lastTurnState,
-              source: 'reconciled_cli',
-            };
-          }
-          return ag;
-        });
-        if (patched) {
-          snap = buildSnapshot(paths, { ...snapInput, liveAgents: reconciledAgents });
-        }
-      }
+    function currentSnapshot() {
+      const health = hydrationFailedAt
+        ? { ...sourceHealth, degraded: true, reason: sourceHealth.reason || 'worktree_ps_unavailable' }
+        : sourceHealth;
+      return buildSnapshot(paths, { ...snapInput, liveAgents, sourceHealth: health });
+    }
+    let snap = currentSnapshot();
+    const mismatches = detectBidirectionalWorkspaceMismatches(workspaces, snap.tasks);
+    if (mismatches.length && !hydrationFailedAt && Date.now() - lastReconcileAt >= 5000) {
+      lastReconcileAt = Date.now();
+      orca.log?.(`zhixu-order workspace mismatch: ${mismatches.map(m => m.direction).join(',')}`);
+      await hydrateLiveRegistry('mismatch_reconcile');
+      liveAgents = staticAgents.map(enrich);
+      snap = currentSnapshot();
     }
 
     if (snap && snap.ok) {
+      if (chatRes.ok && profileRes.ok && bgRes.ok && !sourceHealth.degraded && !hydrationFailedAt) {
+        const curOpenChatSids = new Set(liveAgents.filter(ag => ag.kind === 'chat').map(ag => ag.orcaSessionId));
+        const curBgChatSids = new Set(backgroundChats.map(ag => ag.sessionId));
+        liveRegistry.gcClosedChats(curOpenChatSids, curBgChatSids);
+      }
       snap.updateNotice = updates.notice;
       lastSnapshot = snap;
       let reviewPlan;
+      let settlementPreview;
       if (chatRes.ok && profileRes.ok) {
-        if (flowAtRead === reviewFlow && !settlingReviewSids.has(reviewFlow.currentSid)) {
-          reviewPlan = reconcileReviewFlowOnSnapshot(reviewFlow, {
-            nowMs, snap, curLiveIds, ownClosedSids, profileFocus, prevOpenSnapBySid,
-          });
-          reviewFlow = reviewPlan.flow;
+        if (flowAtRead === reviewFlow) {
+          const settling = settlingReviewSids.get(reviewFlow.currentSid);
+          if (settling?.seq === reviewFlow.switchSeq && !curLiveIds.has(reviewFlow.currentSid)) {
+            // 完结请求仍负责续切。关页已生效时，面板先用同一计划显示下一条。
+            settlementPreview = planReviewAdvance(reviewFlow, {
+              nowMs, snap, curLiveIds, profileFocus, closedSnapshot: settling.closedSnapshot,
+            });
+          } else if (settling?.seq !== reviewFlow.switchSeq) {
+            reviewPlan = reconcileReviewFlowOnSnapshot(reviewFlow, {
+              nowMs, snap, curLiveIds, ownClosedSids, profileFocus, prevOpenSnapBySid,
+            });
+            reviewFlow = reviewPlan.flow;
+          }
         }
         const liveBySid = new Map(liveAgents.map((agent) => [agent.orcaSessionId || agent.sessionId, agent]));
         const nextOpenMap = new Map();
@@ -2010,8 +1947,7 @@ export default function activate(orca) {
         lastMeetingsTriggerAt = nowMs;
         maybeRefreshMeetingsAsync(paths);
       }
-      await syncStatusBarAndNotify(snap);
-      const displaySnap = projectReviewAdvanceFocus(snap, reviewFlow === reviewPlan?.flow ? reviewPlan : null);
+      const displaySnap = projectReviewAdvanceFocus(snap, reviewPlan || settlementPreview);
       lastDisplaySnapshot = displaySnap;
       const sig = snapshotSignature(displaySnap);
       if (forcePost || sig !== lastSignature) {
@@ -2024,13 +1960,14 @@ export default function activate(orca) {
         setImmediate(() => { void executeReviewAdvance(reviewPlan); });
       } else if (reviewPlan?.action === 'cleared' || reviewPlan?.action === 'brake') {
         if (reviewFlow === reviewPlan.flow) {
-          orca.panels.post('review.step', {
+          orca.panels.post('review.step', sanitizeJsonValue({
             mode: reviewPlan.action, remaining: 0,
             hiddenClosedCount: reviewPlan.hiddenClosedCount || 0,
             closedSnapshot: reviewPlan.closedSnapshot,
-          });
+          }));
         }
       }
+      await syncStatusBarAndNotify(snap);
     }
     return snap;
   }
@@ -2397,7 +2334,14 @@ export default function activate(orca) {
         if (opened?.ok === false) throw new Error('workspace_open_failed');
         switchedWs = true;
         refreshContainer = true;
-        ({ profile, context } = await waitForWorkspace({ read, readContext, inTarget, contextInTarget, delay: sleep }));
+        ({ profile, context } = await waitForWorkspace({
+          read, readContext, inTarget, contextInTarget, delay: sleep,
+          onOther: (_, ctx) => {
+            if (ctx?.workspaceId && !sameWorkspace(ctx.workspaceId, origin.workspaceId, workspaceRegistry, ctx.path, origin.path)) {
+              throw new Error('workspace_changed');
+            }
+          },
+        }));
       }
       await focusVerified({ sid, tabId: resolvedTabId, title, engine, read, runTabAx: guardedAx, trace,
         readLiveTab: guardedLiveTab, targetWorkspace: hostId, delay: sleep, registry: workspaceRegistry,
@@ -2536,7 +2480,7 @@ export default function activate(orca) {
       const snap = lastSnapshot;
       const rawProfile = await readFreshProfileFocus();
       const profile = applyLiveFocusOverride(rawProfile, liveFocusHint, { workspaceRegistry });
-      if (seq !== reviewFlow.switchSeq) return { ok: false, reason: 'superseded' };
+      if (request !== focusRequestSeq || seq !== reviewFlow.switchSeq) return { ok: false, reason: 'superseded' };
       reviewFlow = { ...reviewFlow, originAnchor: captureOriginAnchor(snap, profile, sid, workspaceRegistry) };
     }
     const finishReviewFocus = (success, alreadyExact = false) => {
@@ -2567,7 +2511,7 @@ export default function activate(orca) {
       }
     }
     finishReviewFocus(r.focusedTab || wasAlreadyExact, wasAlreadyExact);
-    await requestRefresh('focus', true);
+    scheduleDebouncedRefresh('focus', 0, { forcePost: true, priority: true });
     return { ok: true, switchedWs: r.switchedWs, focusedTab: r.focusedTab, method: String(r.method || ''), reason: String(r.reason || '') };
   }
 
@@ -2677,7 +2621,7 @@ export default function activate(orca) {
           if (!rec || typeof rec !== 'object') return;
           if (markedAt > 0 && Number(rec.at) !== markedAt) return;
           if (fresh) {
-            rec.seq = Math.max(Number(rec.seq) || 0, Number(fresh.lastSequence) || 0);
+            rec.seq = Math.max(Number(rec.seq) || 0, Number(fresh.effectiveSequence ?? fresh.lastSequence) || 0);
             rec.submitAt = Math.max(Number(rec.submitAt) || 0, Number(fresh.lastSubmitAtSec) || 0);
             rec.turnAt = Math.max(Number(rec.turnAt) || 0, Number(fresh.lastTurnAtSec) || Number(fresh.lastActivityAtSec) || 0);
           }
@@ -2968,7 +2912,7 @@ export default function activate(orca) {
     if (!key) return { ok: false, reason: 'missing_id', message: '缺少会话编号' };
     const task = (lastSnapshot?.tasks || []).find((x) => x.id === key);
     if (task?.isBlank) {
-      return { ok: false, closedTab: false, reason: 'blank_session', message: '空白未发言标签请直接按 ⌘W 关闭' };
+      return { ok: false, closedTab: false, reason: 'blank_session', message: '空白未发言标签可直接关闭' };
     }
     const title = String(input.title || task?.title || '');
     const workspaceId = String(input.workspaceId || task?.workspaceId || '');
@@ -2988,7 +2932,7 @@ export default function activate(orca) {
     const prevQueueSids = [...reviewFlow.queueSids];
     const closedSnapshot = task ? { ...task } : null;
     let verifiedExactClose = false;
-    if (shouldAdvance) settlingReviewSids.add(sid);
+    if (shouldAdvance) settlingReviewSids.set(sid, { seq, closedSnapshot });
     try {
       const expectedSeq = closeCancelSeqByKey.get(key) || 0;
       let activeWs = '';
@@ -3024,7 +2968,7 @@ export default function activate(orca) {
         return {
           ok: false, closedTab: false, reason: 'close_tab_failed',
           message: allowCloseFocused
-            ? '标签页没关掉，会话已保留，请重试或手动按 ⌘W 关闭'
+            ? '标签页没关掉，会话已保留，请重试或手动关闭'
             : '会话标签页没关掉，会话已保留，请切回会话后重试',
         };
       }
@@ -3065,9 +3009,9 @@ export default function activate(orca) {
         clearedWaits,
       };
     } finally {
-      if (shouldAdvance) {
+      if (shouldAdvance && settlingReviewSids.get(sid)?.seq === seq) {
         settlingReviewSids.delete(sid);
-        if (seq === reviewFlow.switchSeq) scheduleDebouncedRefresh('review_settle', 60, { priority: true });
+        scheduleDebouncedRefresh('review_settle', 60, { priority: true });
       }
     }
   }
@@ -3709,26 +3653,8 @@ export default function activate(orca) {
       }));
     }),
     orca.events.on('agent.status.changed', (ev) => {
-      // 仅对真实终端窗格（带 terminalId 且非 structured-agent-session-*）缓存终端态；
-      // 原生结构化聊天事件照常作为瞬时门铃触发只读库增量刷新，但绝不写入 terminalByPane 造成幽灵重复行。
-      if (ev && ev.paneKey && ev.terminalId && !extractStructuredSid(ev.paneKey)) {
-        const tid = String(ev.terminalId).trim();
-        terminalByPane.set(ev.paneKey, {
-          orcaSessionId: `term-${tid}`,
-          kind: 'terminal',
-          source: 'agent_status_event',
-          agent: 'codex',
-          state: String(ev.state || 'done'),
-          lastTurnState: ev.state === 'working' ? 'open' : 'settled',
-          lastTurnOutcome: String(ev.mainAgent?.outcome || ''),
-          worktreeId: String(ev.workspaceListId || ev.workspaceId || ''),
-          paneKey: String(ev.paneKey),
-          terminalId: tid,
-          title: String(ev.title || '终端会话'),
-          updatedAt: Number(ev.receivedAt) || Date.now(),
-        });
-      }
-      scheduleDebouncedRefresh('agent.status', 100);
+      liveRegistry.ingestStatusChanged(ev);
+      scheduleDebouncedRefresh('agent.status', 40, { priority: true });
     }),
     orca.events.on('workspace.changed', (payload) => {
       lastFocusedContext = payload?.context || null;
@@ -3772,6 +3698,7 @@ export default function activate(orca) {
   return {
     dispose() {
       disposed = true;
+      clearTimeout(hydrationRetry);
       clearInterval(liveFocusTimer);
       reviewFlow = resetReviewFlow(reviewFlow);
       tabAx.close();

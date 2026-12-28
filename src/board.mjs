@@ -585,6 +585,14 @@ export function isExcludedOrchestrationWorker(sessionInfo, {
   return !(submitted > 0 && submitted >= (Number(worker.latestDispatchAtSec) || 0) - 2);
 }
 
+function nativeStateOf(ag) {
+  return String(ag.nativeState ?? (ag.source === 'orca_db' ? '' : ag.state || '')).toLowerCase();
+}
+
+function nativeAsk(ag) {
+  return ['blocked', 'waiting', 'permission'].includes(nativeStateOf(ag));
+}
+
 export function orchestrationWorkerFilter(activeWorkers, user, { allowPendingCards = true } = {}) {
   const workersBySid = activeWorkers?.workersBySessionId;
   const workersByPane = activeWorkers?.workersByPaneKey;
@@ -598,10 +606,7 @@ export function orchestrationWorkerFilter(activeWorkers, user, { allowPendingCar
       const at = normalizeTs(user?.[field]?.[key]?.at, 0);
       return at > 0 && at >= dispatchAt - 2;
     });
-    const hasPendingCard = allowPendingCards && (
-      sessionInfo.pendingCards?.length > 0 || Number(sessionInfo.pendingCardCount) > 0
-      || ['blocked', 'waiting', 'permission'].includes(String(sessionInfo.state || '').toLowerCase())
-    );
+    const hasPendingCard = allowPendingCards && nativeAsk(sessionInfo);
     return isExcludedOrchestrationWorker(sessionInfo, { workersBySid, workersByPane, hasPendingCard, hasExplicitUserHold });
   };
 }
@@ -611,8 +616,7 @@ export function isBlankUntitledSession(ag, { hasPendingCard = false, holds = [],
   const title = String(ag.title || '').trim();
   if (title && title !== '未命名会话') return false;
   if (hasPendingCard) return false;
-  if (ag.hasOpenTurn) return false;
-  const stateRaw = String(ag.state || '').toLowerCase();
+  const stateRaw = nativeStateOf(ag);
   if (['working', 'blocked', 'waiting', 'permission'].includes(stateRaw)) return false;
   if (Number(ag.totalTokens || 0) > 0) return false;
   if (Number(ag.lastSubmitAtSec || 0) > 0) return false;
@@ -1476,9 +1480,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   const seenMap = readJson(paths.seenFile, {});
   const compactMap = readJson(paths.compactFile, {});
   const orphanMap = readJson(paths.orphanFile, {});
-  const stopSignals = payload.stopSignals instanceof Map
-    ? payload.stopSignals
-    : loadStopSignals(paths.signalsDir);
+  let stopSignals = payload.stopSignals instanceof Map ? payload.stopSignals : null;
 
   const doneMap = user?.['完成'] && typeof user['完成'] === 'object' ? user['完成'] : {};
   const deferMap = user?.['放一放'] && typeof user['放一放'] === 'object' ? user['放一放'] : {};
@@ -1527,11 +1529,24 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     }
   }
 
-  const liveAgents = Array.isArray(payload.liveAgents) ? payload.liveAgents : [];
+  const statuses = payload.liveStatusBySid;
+  const withNative = ag => {
+    if (!ag || ag.kind === 'terminal') return ag;
+    const sid = ag.orcaSessionId || ag.sessionId;
+    const status = statuses instanceof Map ? statuses.get(sid) : statuses?.[sid];
+    if (!status) return ag;
+    return {
+      ...ag, nativeState: status.state ?? status.nativeState ?? '',
+      mainAgentState: status.mainAgentState, mainAgentOutcome: status.mainAgentOutcome,
+      nativeStateStartedAtSec: status.startedAtSec ?? status.nativeStateStartedAtSec,
+      hasLiveChildren: status.hasLiveChildren,
+    };
+  };
+  const liveAgents = Array.isArray(payload.liveAgents) ? payload.liveAgents.map(withNative) : [];
   const historySessions = Array.isArray(payload.historySessions) ? payload.historySessions : [];
-  const recentClosedChats = Array.isArray(payload.recentClosedChats) ? payload.recentClosedChats : [];
-  const deferredClosedChats = Array.isArray(payload.deferredClosedChats) ? payload.deferredClosedChats : [];
-  const backgroundChats = Array.isArray(payload.backgroundChats) ? payload.backgroundChats : [];
+  const recentClosedChats = Array.isArray(payload.recentClosedChats) ? payload.recentClosedChats.map(withNative) : [];
+  const deferredClosedChats = Array.isArray(payload.deferredClosedChats) ? payload.deferredClosedChats.map(withNative) : [];
+  const backgroundChats = Array.isArray(payload.backgroundChats) ? payload.backgroundChats.map(withNative) : [];
   const recentSearchHits = Array.isArray(payload.recentSearchHits) ? payload.recentSearchHits : [];
   const workspaces = Array.isArray(payload.workspaces) ? payload.workspaces : [];
   const focusedWorkspace = payload.focusedWorkspace || {};
@@ -1662,9 +1677,9 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const sid = String(ag.orcaSessionId || ag.sessionId || '');
     if (!sid) continue;
     const title = String(ag.title || ag.workspace || '未命名会话').trim();
-    const stateRaw = String(ag.state || '').toLowerCase();
+    const stateRaw = nativeStateOf(ag);
     const pendingCards = Array.isArray(ag.pendingCards) ? ag.pendingCards : [];
-    const hasPendingCard = pendingCards.length > 0 || ['blocked', 'waiting', 'permission'].includes(stateRaw);
+    const hasPendingCard = nativeAsk(ag);
     if (excludeWorkerBySid(sid)) {
       payload.onOpenTabExcluded?.(sid, 'worker');
       continue;
@@ -1700,17 +1715,18 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const lastActivityAtSec = Number(ag.lastActivityAtSec) || 0;
     const fallbackUpdatedSec = normalizeTs(ag.updatedAt, nowSec);
     // 对话真实活跃时刻：优先用回合/提交时刻，不用易被元数据刷新污染的 record.updatedAt
-    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastActivityAtSec) || fallbackUpdatedSec;
-    const lastSequence = Number(ag.lastSequence) || 0;
+    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || fallbackUpdatedSec;
+    const lastSequence = Number(ag.effectiveSequence ?? ag.lastSequence) || 0;
 
     liveByKey.set(key, { key, sessionId: sid, title, ws: wsName, workspaceId: officialWsId, engine: engineLabel, updatedAt: convAtSec });
 
     const nativeId = String(ag.nativeId || '');
-    const stopSignal = stopSignals.get(sid) || (nativeId ? stopSignals.get(nativeId) : null) || null;
+    const structured = ag.source === 'orca_db' || ag.kind === 'chat';
+    if (!structured) stopSignals ??= loadStopSignals(paths.signalsDir);
+    const stopSignal = structured ? null : stopSignals.get(sid) || (nativeId ? stopSignals.get(nativeId) : null) || null;
     const holds = [...(Array.isArray(ag.holds) ? ag.holds : [])];
-    // 遵守「现场答得上来时不许事后记录改口」：原生聊天库已提供实时 live_work，不再叠加旧 Stop 名单；
-    // 仅在缺少原生实时态（如终端或降级通道）且信号不晚于上一轮时才参考 Stop 里的后台任务名单。
-    if (ag.source !== 'orca_db' && stopSignal && Array.isArray(stopSignal.tasks) && (Number(stopSignal.at) || 0) >= convAtSec - 2) {
+    // 外部停止记录只适用于终端。回退不会撤销已经写出的记录。
+    if (stopSignal && Array.isArray(stopSignal.tasks) && (Number(stopSignal.at) || 0) >= convAtSec - 2) {
       const finishedIds = new Set(Array.isArray(ag.finishedTaskIds) ? ag.finishedTaskIds : []);
       const aliveSigTasks = stopSignal.tasks.filter((t) => {
         if (!t || typeof t !== 'object') return false;
@@ -1740,12 +1756,11 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       sourceUnknown: Boolean(ag.sourceUnknown),
       unknownReason: ag.unknownReason || '',
       pendingCards,
-      terminalState: ag.kind === 'terminal' ? stateRaw : (ag.source === 'orca_db' ? '' : stateRaw),
+      nativeState: stateRaw,
+      mainAgentState: ag.mainAgentState ?? ag.mainAgent?.state,
+      mainAgentOutcome: ag.mainAgentOutcome ?? ag.mainAgent?.outcome,
+      hasLiveChildren: ag.hasLiveChildren,
       stopSignal,
-      lastTurnState: ag.lastTurnState || (stateRaw === 'working' ? 'open' : (stateRaw === 'done' ? 'settled' : '')),
-      lastTurnOutcome: ag.lastTurnOutcome || '',
-      latestTurnLifecycle: ag.latestTurnLifecycle || '',
-      hasOpenTurn: Boolean(ag.hasOpenTurn),
       lastSubmitAtSec,
       lastTurnSettledAtSec,
       turnAtSec: lastTurnAtSec || lastTurnSettledAtSec,
@@ -1836,7 +1851,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
         seen: true,
         autoDismissed: false,
         dismissedAt: 0,
-        next: '点开查看，不需要可按 ⌘W 关闭',
+        next: '点开查看，不需要可直接关闭',
         updatedAt: tabFields.createdAtSec || fallbackUpdatedSec,
       });
       continue;
@@ -1988,7 +2003,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const isWorkerHeld = decision.seg === 'ai' && decision.phase === LIVE_PHASE.HELD && activeWorkerCount > 0;
     const runningStartSec = isWorkerHeld && activeWorkerStartedAtSec > 0
       ? activeWorkerStartedAtSec
-      : (lastSubmitAtSec > lastTurnSettledAtSec ? lastSubmitAtSec : (lastTurnAtSec || convAtSec));
+      : (Number(ag.nativeStateStartedAtSec) || lastTurnAtSec || convAtSec);
     const aiElapsedMin = decision.seg === 'ai' ? Math.max(0, Math.floor((nowSec - runningStartSec) / 60)) : 0;
     const aiSlow = decision.seg === 'ai' && aiElapsedMin >= 40;
     const aiStartLabel = decision.seg === 'ai' ? formatStaticStartClock(runningStartSec) : '';
@@ -2018,7 +2033,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       eta = '';
     } else if (!eta) {
       if (protectedClosing) eta = '已收尾';
-      else if (decision.seg === 'glance') eta = '看一眼';
+      else if (decision.seg === 'glance') eta = '待核对';
       else if (decision.phase === LIVE_PHASE.ASK) eta = decision.reason;
       else if (decision.phase === LIVE_PHASE.HALTED) eta = decision.reason;
     }
@@ -2116,6 +2131,14 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   for (const c of deferredClosedChats) {
     if (c?.sessionId) deferredClosedBySid.set(String(c.sessionId), c);
   }
+  const closedFacts = (sid, closed) => {
+    const ag = closed || withNative({ sessionId: sid });
+    return {
+      nativeState: nativeStateOf(ag), mainAgentState: ag.mainAgentState,
+      mainAgentOutcome: ag.mainAgentOutcome, pendingCards: ag.pendingCards, stopSignal: null,
+    };
+  };
+  const closedLive = (sid, closed) => resolveLivePhase(closedFacts(sid, closed));
   const closedDeferredKeys = new Set();
   for (const [key, deferRec] of Object.entries(deferMap)) {
     if (!key.startsWith('orca_') || liveKeys.has(key) || !deferRec || typeof deferRec !== 'object') continue;
@@ -2149,24 +2172,18 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const [engineLabel, engineShort, agentNorm] = engineLabels(closed?.agent || deferRec.engine || searchHit?.agent);
     const nativeId = String(closed?.nativeId || deferRec.nativeId || searchHit?.sessionId || '');
 
-    const lastSequence = Number(closed?.lastSequence) || Number(deferRec.seq) || 0;
+    const lastSequence = Number(closed?.effectiveSequence ?? closed?.lastSequence ?? deferRec.seq) || 0;
     const lastSubmitAtSec = Number(closed?.lastSubmitAtSec) || Number(deferRec.submitAt) || 0;
     const lastTurnAtSec = Number(closed?.lastTurnAtSec) || Number(deferRec.turnAt) || 0;
     const lastTurnSettledAtSec = Number(closed?.lastTurnSettledAtSec) || lastTurnAtSec;
     const lastActivityAtSec = Number(closed?.lastActivityAtSec) || 0;
     const fallbackUpdatedSec = normalizeTs(closed?.updatedAt || searchHit?.updatedAt, Number(deferRec.at) || nowSec);
-    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastActivityAtSec) || fallbackUpdatedSec;
+    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || fallbackUpdatedSec;
 
     const facts = {
       sourceUnknown: false,
       unknownReason: '',
-      pendingCards: [],
-      terminalState: '',
-      stopSignal: null,
-      lastTurnState: String(closed?.lastTurnState || 'settled'),
-      lastTurnOutcome: String(closed?.lastTurnOutcome || 'success'),
-      latestTurnLifecycle: '',
-      hasOpenTurn: false,
+      ...closedFacts(sid, closed),
       lastSubmitAtSec,
       lastTurnSettledAtSec,
       turnAtSec: lastTurnAtSec || lastTurnSettledAtSec,
@@ -2238,7 +2255,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       tabClosed: true,
       source: 'deferred_closed',
       seg,
-      phase: LIVE_PHASE.QUIET,
+      phase: closedLive(sid, closed).phase,
       phaseReason: expiredOnly ? '推迟到期，标签已收起' : '已放一放，标签已收起',
       pendingCardKind: '',
       pendingCardCount: 0,
@@ -2310,24 +2327,18 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const [engineLabel, engineShort, agentNorm] = engineLabels(closed?.agent || mwRec.engine || searchHit?.agent);
     const nativeId = String(closed?.nativeId || mwRec.nativeId || searchHit?.sessionId || '');
 
-    const lastSequence = Number(closed?.lastSequence) || Number(mwRec.seq) || 0;
+    const lastSequence = Number(closed?.effectiveSequence ?? closed?.lastSequence ?? mwRec.seq) || 0;
     const lastSubmitAtSec = Number(closed?.lastSubmitAtSec) || Number(mwRec.submitAt) || 0;
     const lastTurnAtSec = Number(closed?.lastTurnAtSec) || Number(mwRec.turnAt) || 0;
     const lastTurnSettledAtSec = Number(closed?.lastTurnSettledAtSec) || lastTurnAtSec;
     const lastActivityAtSec = Number(closed?.lastActivityAtSec) || 0;
     const fallbackUpdatedSec = normalizeTs(closed?.updatedAt || searchHit?.updatedAt, Number(mwRec.at) || nowSec);
-    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastActivityAtSec) || fallbackUpdatedSec;
+    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || fallbackUpdatedSec;
 
     const facts = {
       sourceUnknown: false,
       unknownReason: '',
-      pendingCards: [],
-      terminalState: '',
-      stopSignal: null,
-      lastTurnState: String(closed?.lastTurnState || 'settled'),
-      lastTurnOutcome: String(closed?.lastTurnOutcome || 'success'),
-      latestTurnLifecycle: '',
-      hasOpenTurn: false,
+      ...closedFacts(sid, closed),
       lastSubmitAtSec,
       lastTurnSettledAtSec,
       turnAtSec: lastTurnAtSec || lastTurnSettledAtSec,
@@ -2384,7 +2395,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       tabClosed: true,
       source: 'wait_closed',
       seg,
-      phase: LIVE_PHASE.QUIET,
+      phase: closedLive(sid, closed).phase,
       phaseReason: pullForDue ? '截止临近自动拉回' : '手动移入等别人回，标签已收起',
       pendingCardKind: '',
       pendingCardCount: 0,
@@ -2489,7 +2500,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const [engineLabel, engineShort, agentNorm] = engineLabels(closed?.agent || searchHit?.agent);
     const nativeId = String(closed?.nativeId || searchHit?.sessionId || '');
 
-    const lastSequence = Number(closed?.lastSequence) || 0;
+    const lastSequence = Number(closed?.effectiveSequence ?? closed?.lastSequence) || 0;
     const lastSubmitAtSec = Number(closed?.lastSubmitAtSec) || 0;
     const lastTurnAtSec = Number(closed?.lastTurnAtSec) || 0;
     const lastTurnSettledAtSec = Number(closed?.lastTurnSettledAtSec) || lastTurnAtSec;
@@ -2575,7 +2586,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       tabClosed: true,
       source: 'wait_ledger_closed',
       seg,
-      phase: LIVE_PHASE.QUIET,
+      phase: closedLive(sid, closed).phase,
       phaseReason: isOnlyUnsent ? '话术未发，标签已收起' : '等待回信中，标签已收起',
       pendingCardKind: '',
       pendingCardCount: 0,
@@ -2639,16 +2650,19 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       }
     }
   }
-  for (const bg of backgroundChats) {
+  // 已追踪会话可能先收到原生事件，稍后才出现在后台表。
+  const activeTracked = deferredClosedChats.filter(c => c && (nativeAsk(c) || nativeStateOf(c) === 'working'));
+  for (const bg of [...activeTracked, ...backgroundChats]) {
     if (!bg?.sessionId || excludeWorkerBySid(String(bg.sessionId))) continue;
     const key = `orca_${bg.sessionId}`;
     if (liveKeys.has(key)) continue;
     const hasExplicitWake = mergedWoken[key]?.hasReplyReceipt === true;
-    const hasPendingCard = Number(bg.pendingCardCount || 0) > 0;
+    const hasPendingCard = nativeAsk(bg);
     if (isOrcaBotSession(bg) && !hasPendingCard && !hasExplicitWake) continue;
     deferredClosedBySid.set(String(bg.sessionId), bg);
-    const bgAt = Math.max(Number(bg.lastSubmitAtSec) || 0, Number(bg.lastTurnAtSec) || 0, Number(bg.lastActivityAtSec) || 0);
-    const isActiveBg = Boolean(bg.hasOpenTurn || hasPendingCard || bg.lastTurnState === 'open');
+    const isActiveBg = hasPendingCard || nativeStateOf(bg) === 'working';
+    const bgAt = Math.max(Number(bg.lastSubmitAtSec) || 0, Number(bg.lastTurnAtSec) || 0,
+      isActiveBg ? Number(bg.nativeStateStartedAtSec) || 0 : 0) || Number(bg.lastActivityAtSec) || 0;
     const doneRec = doneMap[key];
     const doneAt = Number(doneRec?.at) || 0;
     const hasPostDoneActivity = bgAt > 0 && (doneAt === 0 || bgAt > doneAt + 2);
@@ -2669,34 +2683,36 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
   for (const [key, wrec] of Object.entries(mergedWoken)) {
     if (!key.startsWith('orca_') || liveKeys.has(key) || !wrec || typeof wrec !== 'object') continue;
+    const sid = key.slice(5);
+    if (excludeWorkerBySid(sid)) continue;
+    const closed = deferredClosedBySid.get(sid) || closedBySidQuick.get(sid) || null;
+    const live = closedLive(sid, closed);
+    const hasPendingCard = live.phase === LIVE_PHASE.ASK;
+    const isRunning = live.phase === LIVE_PHASE.RUNNING || live.phase === LIVE_PHASE.HELD;
+    const active = hasPendingCard || isRunning;
     const wAt = Number(wrec.at) || 0;
-    if (!wAt || (nowSec - wAt) > ARCHIVE_WINDOW_SEC) continue;
+    if (!wAt || (!active && (nowSec - wAt) > ARCHIVE_WINDOW_SEC)) continue;
     const doneRec = doneMap[key];
     if (doneRec && typeof doneRec === 'object' && (Number(doneRec.at) || 0) >= wAt) continue;
     const deferRec = deferMap[key];
     const mwRec = manualWait[key];
     const newerHoldAt = Math.max(Number(deferRec?.at) || 0, Number(mwRec?.at) || 0);
     // 已处理过的旧回信绝不覆盖用户之后新做的「稍后再说 / 等别人回」
-    if (newerHoldAt >= wAt) continue;
-    const sid = key.slice(5);
-    if (excludeWorkerBySid(sid)) continue;
-    const closed = deferredClosedBySid.get(sid) || closedBySidQuick.get(sid) || null;
+    if (!active && newerHoldAt >= wAt) continue;
     const searchHit = searchByStructSid.get(sid) || null;
     const title = String(closed?.title || searchHit?.title || '').trim();
     if (!title || ignoredTitles.has(title) || title === 'Home') continue;
 
-    const lastTurnState = String(closed?.lastTurnState || 'settled');
     const lastTurnAtSec = Number(closed?.lastTurnAtSec) || 0;
     const lastSubmitAtSec = Number(closed?.lastSubmitAtSec) || 0;
     const lastActivityAtSec = Number(closed?.lastActivityAtSec) || 0;
-    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastActivityAtSec) || wAt;
+    const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || wAt;
     const parsed = parseLastMessage(closed?.lastAssistantMessage || '');
     const isReplyWoken = wrec.hasReplyReceipt !== false;
     const chLabel = isReplyWoken ? normalizeWaitChannel(wrec.channel, profile) : '';
     const fromLabel = String(wrec.from || '').trim();
-    const hasPendingCard = Number(closed?.pendingCardCount || 0) > 0;
     if (!isReplyWoken && !hasPendingCard && isOrcaBotSession(closed)) continue;
-    const isRunning = !hasPendingCard && (Boolean(closed?.hasOpenTurn) || lastTurnState === 'open' || ((nowSec - wAt) < 180 && convAtSec < wAt - 2));
+    const runningStartSec = Number(closed?.nativeStateStartedAtSec) || lastTurnAtSec || convAtSec;
     const nativeId = String(closed?.nativeId || searchHit?.sessionId || '');
     const pinRec = pinnedMap[key];
     const { dueTs, dueLabel, dueUrgent } = resolveTaskDue(
@@ -2717,10 +2733,10 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const ov = overrideMap[key] && typeof overrideMap[key] === 'object' ? overrideMap[key] : {};
     const star = resolveTaskStar(user, key, ov, title, convAtSec, dueUrgent, nowSec);
     const hasUnverified = unverifiedReplies.has(key) && !isRunning;
-    const closing = !hasPendingCard && !isRunning && parsed.explicitDone && !hasUnverified;
+    const closing = live.phase === LIVE_PHASE.QUIET && parsed.explicitDone && !hasUnverified;
     const protectedClosing = closing && closingProtectionReason(pinned, star);
     const seg = isRunning ? 'ai' : (closing && !protectedClosing ? 'closing' : 'me');
-    const phase = hasPendingCard ? LIVE_PHASE.ASK : (isRunning ? LIVE_PHASE.RUNNING : LIVE_PHASE.QUIET);
+    const phase = live.phase;
     const replySender = fromLabel ? `（${fromLabel}）` : '';
     const runningText = isReplyWoken ? `收到${chLabel}${replySender}回信，后台已拉起处理中…` : '后台运行中';
     const stoppedText = isReplyWoken ? `收到${chLabel}回信已处理，点开查看` : '后台已停下，点开查看';
@@ -2730,12 +2746,12 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
         ? runningText
         : (parsed.summary || parsed.next || (protectedClosing ? '已收尾，点开查看' : stoppedText)), parsed.summary);
     const eta = isRunning
-      ? formatStaticStartClock(wAt)
+      ? formatStaticStartClock(runningStartSec)
       : (isReplyWoken
         ? (seg === 'closing' ? '' : (protectedClosing ? (parsed.eta || '已收尾') : '有新回信'))
         : (parsed.eta || ''));
     const runningReason = isReplyWoken ? '后台回信拉起运行中' : '后台运行中';
-    const stoppedReason = isReplyWoken ? '后台回信已处理' : '后台已停下';
+    const stoppedReason = phase === LIVE_PHASE.HALTED ? live.reason : (isReplyWoken ? '后台回信已处理' : '后台已停下');
     const phaseReason = (isReplyWoken && protectedClosing)
       || (hasPendingCard ? '待审批或回答问题' : (isRunning ? runningReason : stoppedReason));
 
@@ -2744,7 +2760,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       // 仅当本条回信晚于当前等待/推迟登记时间时，才将其从 wait/defer 升级回 ai/me/closing
       const cur = tasks[existingIdx];
       const curHoldAt = Math.max(newerHoldAt, Number(cur.waitSince) || 0);
-      if ((cur.seg === 'wait' || cur.seg === 'defer') && wAt > curHoldAt) {
+      if (active || ((cur.seg === 'wait' || cur.seg === 'defer') && wAt > curHoldAt)) {
         tasks[existingIdx] = {
           ...cur,
           seg,
@@ -2758,7 +2774,11 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
           dueUrgent,
           next: nextDisplay,
           eta,
-          aiStartLabel: isRunning ? formatStaticStartClock(wAt) : '',
+          pendingCardKind: live.pendingCardKind,
+          pendingCardCount: live.pendingCardCount,
+          zap: live.zap,
+          runningStartSec: isRunning ? runningStartSec : 0,
+          aiStartLabel: isRunning ? formatStaticStartClock(runningStartSec) : '',
           hasNewReply: isReplyWoken,
           unverifiedReply: hasUnverified,
           seen: false,
@@ -2798,8 +2818,9 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       seg,
       phase,
       phaseReason,
-      pendingCardKind: hasPendingCard ? 'ask' : '',
-      pendingCardCount: Number(closed?.pendingCardCount || 0),
+      pendingCardKind: live.pendingCardKind,
+      pendingCardCount: live.pendingCardCount,
+      runningStartSec: isRunning ? runningStartSec : 0,
       unverifiedWait: false,
       unverifiedReply: hasUnverified,
       hasNewReply: isReplyWoken,
@@ -2831,16 +2852,16 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       waitOverLimit: false,
       waitUnsent: false,
       unsentStale24h: false,
-      aiElapsedMin: isRunning ? Math.max(0, Math.floor((nowSec - wAt) / 60)) : 0,
-      aiSlow: isRunning && (nowSec - wAt) >= 40 * 60,
-      aiStartLabel: isRunning ? formatStaticStartClock(wAt) : '',
+      aiElapsedMin: isRunning ? Math.max(0, Math.floor((nowSec - runningStartSec) / 60)) : 0,
+      aiSlow: isRunning && (nowSec - runningStartSec) >= 40 * 60,
+      aiStartLabel: isRunning ? formatStaticStartClock(runningStartSec) : '',
       activeWorkerCount: 0,
       seen: false,
       autoDismissed: false,
       dismissedAt: 0,
       updatedAt: Math.max(convAtSec, wAt),
       watermark: {
-        seq: Number(closed?.lastSequence) || 0,
+        seq: Number(closed?.effectiveSequence ?? closed?.lastSequence) || 0,
         submitAt: lastSubmitAtSec,
         turnAt: lastTurnAtSec || lastActivityAtSec,
       },
@@ -2891,9 +2912,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const closedTurnAtSec = Math.max(lastTurnSettledAtSec, lastTurnAtSec);
     const pullRec = pullBackMap[key];
     const pullBackAt = Number(typeof pullRec === 'number' ? pullRec : pullRec?.at) || 0;
-    const hasPendingOrOpen = Boolean(closed?.hasOpenTurn)
-      || String(closed?.lastTurnState || '').toLowerCase() === 'open'
-      || Number(closed?.pendingCardCount || 0) > 0;
+    const hasPendingOrOpen = closedLive(sid, closed).phase !== LIVE_PHASE.QUIET;
     const isSettledAfterDue = Boolean(
       closed
       && (parsed.tailKind === 'none' || parsed.explicitDone)
@@ -2939,7 +2958,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       tabClosed: true,
       source: 'hard_due_closed',
       seg: 'me',
-      phase: LIVE_PHASE.QUIET,
+      phase: closedLive(sid, closed).phase,
       phaseReason: '保留有效硬截止，标签已收起',
       pendingCardKind: '',
       pendingCardCount: 0,
@@ -2983,7 +3002,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       dismissedAt: 0,
       updatedAt: convAtSec,
       watermark: {
-        seq: Number(closed?.lastSequence) || 0,
+        seq: Number(closed?.effectiveSequence ?? closed?.lastSequence) || 0,
         submitAt: lastSubmitAtSec,
         turnAt: lastTurnAtSec || lastActivityAtSec,
       },
@@ -3011,7 +3030,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       engine, engineShort, agent, phase: LIVE_PHASE.QUIET, updatedAt: Number(rec.at) || 0,
       ...rec.order, isFocused: false, isExactTab: false,
       watermark: {
-        seq: Number(closed?.lastSequence) || Number(rec.seq) || 0,
+        seq: Number(closed?.effectiveSequence ?? closed?.lastSequence ?? rec.seq) || 0,
         submitAt: Number(closed?.lastSubmitAtSec) || Number(rec.submitAt) || 0,
         turnAt: Number(closed?.lastTurnAtSec) || Number(closed?.lastTurnSettledAtSec) || Number(rec.turnAt) || 0,
       },
@@ -3031,7 +3050,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   }
   const isUnsentClosedChat = (chat) => chat && isBlankUntitledSession({
     ...chat, lastSubmitAtSec: chat.lastSubmitAtSec || chat.lastDirectUserSubmitAtSec || chat.lastTurnAtSec,
-  }, { hasPendingCard: chat.pendingCardCount > 0, holds: chat.holds });
+  }, { hasPendingCard: nativeAsk(chat), holds: chat.holds });
   const archivedByKey = new Map();
   for (const [key, rec] of Object.entries(doneMap)) {
     if (!key.startsWith('orca_') || !rec || typeof rec !== 'object') continue;
