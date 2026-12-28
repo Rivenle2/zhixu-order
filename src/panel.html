@@ -38,8 +38,9 @@
   --ease:180ms cubic-bezier(.2,.75,.25,1); --press:90ms ease-out;
   --gutter:clamp(8px,calc(10vw - 24px),11px);
   --zx-logo-a:#248878; --zx-logo-b:#105F5F; --zx-logo-w:#20796E;
-  --idea-gold:#ffcf69; --idea-amber:#df890b; --idea-lamp:#1d1d1f;
-  --idea-halo:0 0 0 2px rgb(255 209 120 / .42), var(--shadow-prominent);
+  --idea-amber:#df890b;
+  --lamp-amber:#d77200; --lamp-honey:#ff9f0a; --lamp-ice:#0a9cfc; --lamp-transmission:.42;
+  --lamp-red:#e53945; --lamp-red-text:#c8243d;
   color-scheme:light;
 }
 html.dark,html[data-theme="dark"]{
@@ -66,8 +67,9 @@ html.dark,html[data-theme="dark"]{
   --scrim:rgb(0 0 0 / .38); --meter:var(--accent); --active-row:rgb(90 166 255 / .12);
   --float-rim:inset 0 0 0 1px rgb(255 255 255 / .09), inset 0 1px 0 var(--glass-edge);
   --zx-logo-a:#408F81; --zx-logo-b:#286D67; --zx-logo-w:#85C6B8;
-  --idea-gold:#ffe09a; --idea-amber:#ffc165; --idea-lamp:#10131a;
-  --idea-halo:inset 0 0 0 1px rgb(255 224 154 / .42), 0 0 0 2px rgb(255 193 101 / .28), 0 2px 8px rgb(0 0 0 / .45);
+  --idea-amber:#ffc165;
+  --lamp-amber:#ffb340; --lamp-ice:#64d2ff; --lamp-transmission:.68;
+  --lamp-red:#ff606c; --lamp-red-text:#ff9b99;
   color-scheme:dark;
 }
 @media (prefers-reduced-transparency:reduce){
@@ -161,31 +163,35 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
   position:relative;gap:4.5px;padding:0 9.5px;color:var(--ink-2);
   transition:background-color var(--ease),box-shadow var(--ease),color var(--ease),transform var(--press);
 }
-#btn-ideas .ico{width:14.5px;height:14.5px;color:var(--muted);fill:transparent;transition:fill var(--ease),color var(--ease)}
+#btn-ideas .idea-light{display:inline-flex;flex:none}
+#btn-ideas .ico{width:14.5px;height:14.5px;overflow:visible;color:var(--lamp-edge,var(--muted))}
 #btn-ideas .idea-cnt{
   display:inline-flex;align-items:center;
   font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif;
   font-size:12px;font-weight:600;line-height:1;padding-top:1px;color:inherit;font-variant-numeric:tabular-nums;
 }
 #btn-ideas .idea-cnt:empty{display:none}
-#btn-ideas::after{
-  content:"";position:absolute;top:0;right:0;width:7px;height:7px;border-radius:var(--r-pill);
-  background:var(--idea-gold);box-shadow:0 0 0 1.5px var(--glass);opacity:0;pointer-events:none;
-  transition:opacity var(--ease);
+/* 只给灯罩内侧上色，胶囊沿用顶栏薄膜，轮廓和灯座不参与呼吸。 */
+#btn-ideas.has-soon{--lamp-edge:var(--lamp-amber);--lamp-fill:var(--lamp-honey);--pulse:3.6s}
+#btn-ideas.has-due{--lamp-edge:var(--accent);--lamp-fill:var(--lamp-ice);--pulse:3.2s}
+#btn-ideas.has-overdue{--lamp-edge:var(--lamp-red);--lamp-fill:var(--lamp-red);--pulse:2.8s;color:var(--lamp-red-text)}
+#btn-ideas .lamp-base{stroke:var(--muted)}
+#btn-ideas .lamp-tint,#btn-ideas .lamp-rays,#btn-ideas .lamp-core{display:none}
+#btn-ideas:is(.has-soon,.has-due,.has-overdue) .lamp-tint{display:inline;opacity:.85}
+#btn-ideas.has-due .lamp-rays{display:inline;stroke-width:1.45}
+#btn-ideas.has-due .lamp-core{display:inline;stroke:var(--on-prominent);stroke-width:1.55}
+#btn-ideas.has-overdue::after{
+  content:"";position:absolute;top:1px;right:1px;width:5.5px;height:5.5px;border-radius:50%;
+  background:var(--lamp-red);box-shadow:0 0 0 1.5px var(--glass),inset 0 .5px 0 var(--glass-edge);pointer-events:none;
 }
-#btn-ideas.has-due{background:var(--idea-lamp);color:#fff;box-shadow:var(--idea-halo)}
-#btn-ideas.has-due:enabled:hover{background:color-mix(in srgb,var(--idea-lamp) 90%,white);box-shadow:var(--idea-halo)}
-#btn-ideas.has-due .ico{color:var(--idea-gold);fill:var(--idea-gold)}
-#btn-ideas.has-due::after{opacity:1}
-#btn-ideas.has-soon{--tone:var(--warn);--bulb:var(--idea-amber);--tint:var(--warn-soft)}
-#btn-ideas.has-overdue{--tone:var(--bad);--bulb:var(--bad);--tint:var(--bad-soft)}
-#btn-ideas:is(.has-soon,.has-overdue){
-  color:var(--tone);background:var(--tint) var(--prominent-sheen);
-  box-shadow:0 0 0 1px color-mix(in srgb,var(--bulb) 46%,transparent),var(--shadow-prominent);
+#btn-ideas:enabled:hover .lamp-tint{filter:brightness(1.12)}
+@keyframes idea-glass{0%,100%{opacity:.68}50%{opacity:1}}
+@media (prefers-reduced-motion:no-preference){
+  #btn-ideas:is(.has-soon,.has-due,.has-overdue) .lamp-tint{animation:idea-glass var(--pulse) ease-in-out infinite}
+  #btn-ideas .lamp-tint{transition:filter var(--ease)}
+  #btn-ideas .idea-light{transition:transform var(--ease)}
+  #btn-ideas:is(.has-soon,.has-due,.has-overdue):enabled:hover .idea-light{transform:translateY(-1px)}
 }
-#btn-ideas:is(.has-soon,.has-overdue):enabled:hover{background-color:color-mix(in srgb,var(--bulb) 12%,var(--tint))}
-#btn-ideas:is(.has-soon,.has-overdue) .ico{color:var(--tone);fill:var(--bulb)}
-#btn-ideas:is(.has-soon,.has-overdue)::after{background:var(--bulb);opacity:1}
 
 /* 聚焦或输入搜索时自动露出的工作区筛选条 */
 .ws-chips{display:flex;align-items:center;gap:5px;overflow-x:auto;padding-bottom:1px;scrollbar-width:none}
@@ -718,7 +724,27 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
 
       <div class="zx-tools">
         <button type="button" class="zm-btn" id="btn-ideas" title="记灵感与查看灵感池" aria-haspopup="dialog" aria-expanded="false">
-          <svg class="ico xs" viewBox="0 0 24 24"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2z"/></svg>
+          <span class="idea-light" aria-hidden="true">
+            <svg class="ico xs" viewBox="0 0 24 24">
+              <defs>
+                <path id="ideaShade" d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2z"/>
+                <linearGradient id="ideaGlass" x1="25%" y1="0%" x2="68%" y2="100%">
+                  <stop stop-color="var(--on-prominent)" stop-opacity=".72"/>
+                  <stop offset="34%" stop-color="color-mix(in srgb,var(--lamp-fill) 76%,white)" stop-opacity="var(--lamp-transmission)"/>
+                  <stop offset="78%" stop-color="var(--lamp-fill)" stop-opacity=".9"/>
+                  <stop offset="100%" stop-color="var(--lamp-fill)" stop-opacity=".38"/>
+                </linearGradient>
+              </defs>
+              <g class="lamp-tint">
+                <use href="#ideaShade" fill="url(#ideaGlass)" stroke="none"/>
+                <path d="M7.6 8.5a4.6 4.6 0 0 1 3.2-3.9" stroke="var(--on-prominent)" stroke-width="1.45"/>
+                <path class="lamp-core" d="M9.6 10.6q2.4 2 4.8 0M12 11.6v3"/>
+              </g>
+              <use href="#ideaShade"/>
+              <path class="lamp-base" d="M9.5 20h5M11 23h2"/>
+              <path class="lamp-rays" d="M0 9h1.8M22.2 9H24M2.4 1.6l1.4 1.2M20.2 2.8l1.4-1.2M12-1.5V-3.3"/>
+            </svg>
+          </span>
           <span class="idea-cnt" id="cnt-ideas"></span>
         </button>
       </div>
