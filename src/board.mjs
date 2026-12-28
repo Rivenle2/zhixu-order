@@ -1339,6 +1339,13 @@ function normalizeTs(raw, fallbackSec) {
   return fallbackSec;
 }
 
+function draftSentThisTurn(sentWaits, unsent, turnConvAtSec) {
+  const sentByUserSec = sentWaits.reduce((latest, wait) => (
+    wait.await_mine ? Math.max(latest, normalizeTs(wait.sent_ts, 0)) : latest
+  ), 0);
+  return sentByUserSec > 0 && !unsent && turnConvAtSec <= sentByUserSec + 60;
+}
+
 function engineLabels(agentKind) {
   const k = String(agentKind || 'antigravity').toLowerCase();
   if (k.includes('codex')) return ['Codex', 'Codex', 'codex'];
@@ -1506,6 +1513,12 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       waitsByKey.get(alias).push(w);
     }
   }
+
+  // 同一条等待账可能以 Orca 编号或原生编号登记。
+  const waitsForSession = (key, nativeId) => Array.from(new Set(
+    [...waitSessionAliases(key), ...waitSessionAliases(nativeId)]
+      .flatMap((alias) => waitsByKey.get(alias) || []),
+  ));
 
   // 汇总与某会话关联的未卡住定时唤醒念头（note-add --at，来源字段为 from，兼容旧字段）
   const noteWakesByKey = new Map();
@@ -1715,6 +1728,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const lastActivityAtSec = Number(ag.lastActivityAtSec) || 0;
     const fallbackUpdatedSec = normalizeTs(ag.updatedAt, nowSec);
     // 对话真实活跃时刻：优先用回合/提交时刻，不用易被元数据刷新污染的 record.updatedAt
+    const turnConvAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastTurnSettledAtSec) || lastActivityAtSec;
     const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || fallbackUpdatedSec;
     const lastSequence = Number(ag.effectiveSequence ?? ag.lastSequence) || 0;
 
@@ -1771,16 +1785,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
     const hist = historyBySid.get(sid) || (nativeId ? historyBySid.get(nativeId) : null) || {};
     const totalTokens = Number(ag.totalTokens || hist.totalTokens || 0) || 0;
-    const waitSeenIds = new Set();
-    const waits = [];
-    for (const candidateKey of [...waitSessionAliases(key), ...(nativeId ? waitSessionAliases(nativeId) : [])]) {
-      for (const w of (waitsByKey.get(candidateKey) || [])) {
-        const wid = String(w.wait_id || w.id || '');
-        if (wid && waitSeenIds.has(wid)) continue;
-        if (wid) waitSeenIds.add(wid);
-        waits.push(w);
-      }
-    }
+    const waits = waitsForSession(key, nativeId);
 
     const isBlank = !sid.startsWith('term-')
       && isBlankUntitledSession({ ...ag, totalTokens, lastSubmitAtSec }, { hasPendingCard, holds, waits });
@@ -1961,6 +1966,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       isPulledBack,
       waits: sentWaits,
       unsent,
+      askSent: draftSentThisTurn(sentWaits, unsent, turnConvAtSec),
       activeWorkerCount,
     });
 
@@ -2452,14 +2458,26 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     if (c?.sessionId) closedBySidQuick.set(String(c.sessionId), c);
   }
   const existingTaskKeys = new Set(tasks.map((t) => t.id));
+  const closedKeysByWaitAlias = new Map();
+  for (const [sid, closed] of deferredClosedBySid) {
+    const key = `orca_${sid}`;
+    for (const alias of waitSessionAliases(closed.nativeId)) {
+      const previous = closedKeysByWaitAlias.get(alias);
+      closedKeysByWaitAlias.set(alias, previous === undefined || previous === key ? key : '');
+    }
+  }
   const waitClosedSeen = new Set();
   for (const w of openWaits) {
-    const sk = String(w.session_id || w.session_key || '');
-    if (!sk || !sk.startsWith('orca_')) continue;
-    if (liveAliasKeys.has(sk) || existingTaskKeys.has(sk) || waitClosedSeen.has(sk)) continue;
+    const waitKey = String(w.session_id || w.session_key || '');
+    if (liveAliasKeys.has(waitKey)) continue;
+    const sk = closedKeysByWaitAlias.get(waitKey) || (waitKey.startsWith('orca_') ? waitKey : '');
+    if (!sk || liveAliasKeys.has(sk) || existingTaskKeys.has(sk) || waitClosedSeen.has(sk)) continue;
     waitClosedSeen.add(sk);
-
-    const wlist = waitsByKey.get(sk) || [w];
+    const sid = sk.slice(5);
+    const closed = deferredClosedBySid.get(sid) || closedBySidQuick.get(sid) || null;
+    const searchHit = searchByStructSid.get(sid) || null;
+    const nativeId = String(closed?.nativeId || searchHit?.sessionId || '');
+    const wlist = waitsForSession(sk, nativeId);
     const unsentList = wlist.filter(isUnsentWait);
     const sentList = wlist.filter((item) => !isUnsentWait(item));
     const isOnlyUnsent = unsentList.length > 0 && sentList.length === 0;
@@ -2473,10 +2491,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
     const exactWaitDays = Math.max(0, (nowSec - waitSince) / 86400);
     const waitDays = Math.round(exactWaitDays * 10) / 10;
-    const sid = sk.slice(5);
     if (excludeWorkerBySid(sid)) continue;
-    const closed = deferredClosedBySid.get(sid) || closedBySidQuick.get(sid) || null;
-    const searchHit = searchByStructSid.get(sid) || null;
     const rawWaitTitle = String(w0.title || w0.subject || '').trim();
     const waitSummary = String(w0.question_summary || w0.subject || w0.chat || '').trim();
     const waitPerson = String(w0.target || w0.target_person || w0.person || w0.who || '对方').trim();
@@ -2498,8 +2513,6 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const officialWsId = String(wsObj.id || rawWsId);
     const wsMeta = classifyWorkspace(wsPath, wsName, paths.devDir, workspaceRules, wsObj.project);
     const [engineLabel, engineShort, agentNorm] = engineLabels(closed?.agent || searchHit?.agent);
-    const nativeId = String(closed?.nativeId || searchHit?.sessionId || '');
-
     const lastSequence = Number(closed?.effectiveSequence ?? closed?.lastSequence) || 0;
     const lastSubmitAtSec = Number(closed?.lastSubmitAtSec) || 0;
     const lastTurnAtSec = Number(closed?.lastTurnAtSec) || 0;
@@ -2562,10 +2575,39 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
         : `等 ${waitPerson}（${waitChannel}${countNote ? ' · ' + countNote : ''}）回复，点开恢复原会话`;
     }
 
+    const facts = {
+      ...closedFacts(sid, closed),
+      lastSubmitAtSec,
+      lastTurnSettledAtSec,
+      turnAtSec: lastTurnAtSec || lastTurnSettledAtSec,
+      lastSequence,
+    };
+    const live = resolveLivePhase(facts);
+    let phaseReason = isOnlyUnsent ? '话术未发，标签已收起' : '等待回信中，标签已收起';
+    if (sentList.some((wait) => wait.await_mine && normalizeTs(wait.sent_ts, 0) > 0)) {
+      const rawPullBack = pullBackMap[sk];
+      const pullBackRec = typeof rawPullBack === 'number' ? { at: rawPullBack } : rawPullBack;
+      const talkAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastTurnSettledAtSec) || lastActivityAtSec;
+      const decision = resolveSessionDecision(facts, parsed, {
+        waits: sentList,
+        unsent: unsentList.length > 0,
+        askSent: draftSentThisTurn(sentList, unsentList.length > 0, talkAtSec),
+        isPulledBack: isUserIntentValid(pullBackRec, facts, { kind: 'pull_back', nowSec }),
+      });
+      seg = decision.seg;
+      phaseReason = decision.reason;
+      if (unverifiedReplies.has(sk) && live.phase === LIVE_PHASE.QUIET) {
+        seg = 'me';
+        phaseReason = '回信未核截止';
+      }
+      if (seg === 'me' || seg === 'ai') nextDisplay = parsed.next || nextDisplay;
+    }
+
     const pullForDue = (seg === 'wait' || seg === 'defer') && shouldPullForDeadline24h(dueTs, waitSince, nowSec);
     if (pullForDue) {
       seg = 'me';
       eta = parsed.eta || '截止临近';
+      phaseReason = '截止临近自动拉回';
     }
 
     tasks.push({
@@ -2586,15 +2628,15 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       tabClosed: true,
       source: 'wait_ledger_closed',
       seg,
-      phase: closedLive(sid, closed).phase,
-      phaseReason: isOnlyUnsent ? '话术未发，标签已收起' : '等待回信中，标签已收起',
-      pendingCardKind: '',
-      pendingCardCount: 0,
+      phase: live.phase,
+      phaseReason,
+      pendingCardKind: live.pendingCardKind,
+      pendingCardCount: live.pendingCardCount,
       unverifiedWait: false,
       pinned,
       pinnedAt,
       star: false,
-      zap: false,
+      zap: live.zap,
       awaited: isOnlyUnsent,
       waitingPerson: isOnlyUnsent,
       due: dueLabel,

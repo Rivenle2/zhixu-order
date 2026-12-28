@@ -2988,9 +2988,10 @@ window.doMarkWaitSent = async id => {
   busyIds.add(id);
   render();
   try {
-    const res = await req('zhixu.mark_wait_sent', { id });
-    if (!res || res.ok === false) {
-      toast('标记已发出失败，请重试');
+    const task = (board.tasks || []).find(x => x.id === id);
+    const res = await req('zhixu.mark_wait_sent', { id, nativeId: task?.nativeId });
+    if (!res || res.ok === false || res.landed === false) {
+      toast(res?.message || '标记已发出失败，请重试');
       return;
     }
     if (expandedId === id) expandedId = null;

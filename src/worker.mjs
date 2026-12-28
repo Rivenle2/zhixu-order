@@ -2982,26 +2982,42 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   handlePanel('zhixu.mark_wait_sent', async (input = {}) => {
     const key = String(input.id || '');
-    if (!key) return { ok: false, error: 'missing id' };
-    let marked = false;
-    if (paths.replyWatchTool && fs.existsSync(paths.replyWatchTool)) {
-      const res = await execFileAsync(
-        '/opt/homebrew/bin/python3',
-        ['-B', paths.replyWatchTool, 'sent', '--session', key],
-        { timeout: 15000 },
-      );
-      marked = Boolean(res.ok);
-      if (!marked) {
-        const res2 = await execFileAsync(
-          '/usr/bin/python3',
-          ['-B', paths.replyWatchTool, 'sent', '--session', key],
-          { timeout: 15000 },
-        );
-        marked = Boolean(res2.ok);
+    if (!key) return { ok: false, marked: false, landed: false, seg: '', reason: '', message: '缺少会话编号' };
+    const task = lastSnapshot?.tasks?.find((item) => item.id === key);
+    const nativeId = task?.nativeId || input.nativeId;
+    const aliases = new Set([...waitSessionAliases(key), ...waitSessionAliases(nativeId)]);
+    const matchingWaits = () => loadOpenWaits(paths.waitingLedgerPath).filter((row) =>
+      waitSessionAliases(row.session_id || row.session_key).some((alias) => aliases.has(alias)));
+    const waits = matchingWaits();
+    const sessions = new Set(waits.filter(isUnsentWait).map((row) => row.session_id || row.session_key));
+    const tool = paths.replyWatchTool;
+    if (sessions.size && tool && fs.existsSync(tool)) {
+      for (const session of sessions) {
+        const args = ['-B', tool, 'sent', '--session', String(session)];
+        const res = await execFileAsync(PYTHON_BIN, args);
+        if (!res.ok && PYTHON_BIN !== '/usr/bin/python3') await execFileAsync('/usr/bin/python3', args);
       }
     }
-    await requestRefresh('mark_wait_sent', true);
-    return { ok: marked };
+    // 以账本读回为准。命令成功返回也可能没有写入任何一笔。
+    const recorded = sessions.size ? matchingWaits() : waits;
+    const marked = recorded.length > 0 && !recorded.some(isUnsentWait);
+
+    let landedTask;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await sleep(120);
+      const snap = (await requestRefresh('mark_wait_sent', true)) || lastSnapshot;
+      landedTask = snap?.tasks?.find((item) => item.id === key);
+      if (landedTask && (landedTask.seg === 'wait' || !landedTask.waitUnsent)) break;
+    }
+    const seg = landedTask?.seg || '';
+    const reason = landedTask?.phaseReason || '';
+    const landed = marked && seg === 'wait';
+    const group = { me: '等我', ai: 'AI 处理中', defer: '放一放', closing: '看后可关' }[seg];
+    const position = group ? `当前在「${group}」` : '侧栏暂未确认归组';
+    const message = marked
+      ? (landed ? '已记为发出，移入「等别人」继续盯回复' : `已记为发出，${position}${reason ? `（${reason}）` : ''}`)
+      : '未确认全部话术已记为发出，请重试';
+    return { ok: marked, marked, landed, seg, reason, message };
   });
 
   async function closeTabForSession(title, targetWorkspaceId, {

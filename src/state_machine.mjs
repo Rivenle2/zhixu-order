@@ -222,10 +222,11 @@ export function resolveLivePhase(facts = {}) {
  * 第二问：停下后球在谁手上（与 lib/segment.py handoff 8 格优先级表完全对齐）。
  */
 export function resolveHandoff(parsed, ctx = {}) {
-  const head = parsed?.headFamily || '';
-  const tail = parsed?.tailKind || 'empty';
-  const waits = Array.isArray(ctx.waits) ? ctx.waits : [];
   const unsent = Boolean(ctx.unsent);
+  const askSent = Boolean(ctx.askSent) && !unsent;
+  const head = askSent && parsed?.headFamily === 'me' ? '' : (parsed?.headFamily || '');
+  const tail = askSent && parsed?.tailKind === 'asked' ? 'other' : (parsed?.tailKind || 'empty');
+  const waits = Array.isArray(ctx.waits) ? ctx.waits : [];
   const holds = Array.isArray(ctx.holds) ? ctx.holds : [];
   const isManualWait = Boolean(ctx.isManualWait);
   const activeWorkerCount = Number(ctx.activeWorkerCount) || 0;
@@ -261,6 +262,11 @@ export function resolveHandoff(parsed, ctx = {}) {
     return holds.length > 0
       ? { seg: 'ai', reason: `等后台：${holds.join('、')}`, unverifiedWait: false }
       : { seg: 'me', reason: '后台已结束，会话未接着', unverifiedWait: false };
+  }
+  // 本轮发话术的动作已办完，仍有实际后台工作时由 AI 接着推进。
+  const clearedRequest = askSent && (parsed?.headFamily === 'me' || parsed?.tailKind === 'asked');
+  if (clearedRequest && (hasWorkingBackground(holds) || activeWorkerCount > 0)) {
+    return { seg: 'ai', reason: holds.length ? `后台干活中：${holds.join('、')}` : '后台工作者处理中', unverifiedWait: false };
   }
   // 第 4 格：等待账上有未结等待或用户手动移入等别人回 → 等别人回
   if (waits.length > 0 || isManualWait) {
@@ -457,6 +463,7 @@ export function resolveSessionDecision(facts, parsed, ctx = {}) {
   const handoff = resolveHandoff(parsed, {
     waits: ctx.waits,
     unsent: ctx.unsent,
+    askSent: ctx.askSent,
     holds: live.holds,
     isManualWait: ctx.isManualWait,
     activeWorkerCount: ctx.activeWorkerCount,
