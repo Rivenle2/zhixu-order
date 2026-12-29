@@ -264,12 +264,15 @@ export function extractContextUsage(payloadJson) {
   const parsed = safeJsonParse(payloadJson, null);
   const cu = parsed?.body?.contextUsage || parsed?.contextUsage;
   if (!cu || typeof cu !== 'object') return { totalTokens: 0, windowTokens: 0 };
-  const usage = cu.used?.usage || cu.usage || {};
-  const input = Number(usage.inputTokens) || 0;
-  const cacheRead = Number(usage.cacheReadInputTokens) || 0;
-  const cacheCreate = Number(usage.cacheCreationInputTokens) || 0;
-  const totalTokens = input + cacheRead + cacheCreate;
-  const windowTokens = Number(cu.window?.tokens) || 0;
+  const used = cu.used;
+  const usage = used?.usage || cu.usage || {};
+  const tokenCount = value => Number.isFinite(value) && value >= 0 ? value : 0;
+  const usageTokens = tokenCount(usage.inputTokens)
+    + tokenCount(usage.cacheReadInputTokens)
+    + tokenCount(usage.cacheCreationInputTokens);
+  const reportedUsed = tokenCount(used?.usedTokens) || tokenCount(cu.usedTokens);
+  const totalTokens = reportedUsed || tokenCount(usageTokens);
+  const windowTokens = tokenCount(cu.window?.tokens) || tokenCount(used?.windowTokens) || tokenCount(cu.windowTokens);
   return { totalTokens, windowTokens };
 }
 
@@ -801,7 +804,7 @@ export class OrcaNativeStore {
         const lastActivityAtSec = normalizeSec(row.last_activity_at);
 
         const pendingCardCnt = Number(row.pending_card_cnt) || 0;
-        const watermark = `${epoch}|${lastSequence}|${pendingCardCnt}`;
+        const watermark = `${epoch}|${lastSequence}|${pendingCardCnt}|${lastTurnAtSec}`;
         let detail = null;
         const cached = this.sessionCache.get(sid);
         if (cached && cached.watermark === watermark) {
@@ -914,9 +917,9 @@ export class OrcaNativeStore {
         this.paths.chatDb,
         `SELECT payload_json
            FROM journal_items ji
-          WHERE session_id = ? AND epoch = ? AND ${schema.visibleItem} AND context_window != 0
+          WHERE session_id = ? AND epoch = ? AND ${schema.visibleItem} AND (context_window != 0 OR turn_marker = 1)
           ORDER BY sequence DESC, sequence_index DESC
-          LIMIT 1`,
+          LIMIT 8`,
         [sessionId, epoch],
       ),
       this.driver.all(
@@ -934,8 +937,18 @@ export class OrcaNativeStore {
       itemId: String(r.item_id), kind: String(r.kind), sequence: Number(r.sequence) || 0,
     }));
     const lastCompletedTurnAtSec = normalizeSec(turnRows[0]?.turn_completed_at);
-    const ctxPayload = ctxRows[0]?.payload_json || '';
-    const { totalTokens, windowTokens } = extractContextUsage(ctxPayload);
+    let totalTokens = 0;
+    let windowTokens = 0;
+    for (const row of ctxRows) {
+      const usage = extractContextUsage(row.payload_json);
+      if (!totalTokens && usage.totalTokens > 0) {
+        totalTokens = usage.totalTokens;
+        windowTokens = usage.windowTokens || windowTokens;
+      } else if (!windowTokens) {
+        windowTokens = usage.windowTokens;
+      }
+      if (totalTokens && windowTokens) break;
+    }
     const lastAssistantMessage = proseRows?.[0]?.payload_json ? extractAssistantText(proseRows[0].payload_json) : '';
 
     return {
@@ -1711,6 +1724,7 @@ export function partitionStructuredChatsByOpenTabs(chatSessions, profileFocus, n
         lastTurnAtSec: s.lastTurnAtSec,
         lastAssistantMessage: s.lastAssistantMessage,
         totalTokens: s.totalTokens,
+        windowTokens: s.windowTokens,
         lastSequence: s.lastSequence,
         effectiveSequence: s.effectiveSequence,
         pendingCards: s.pendingCards,

@@ -1785,11 +1785,12 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     };
 
     const hist = historyBySid.get(sid) || (nativeId ? historyBySid.get(nativeId) : null) || {};
-    const totalTokens = Number(ag.totalTokens || hist.totalTokens || 0) || 0;
+    const contextTokens = Number(ag.totalTokens || 0) || 0;
+    const activityTokens = Number(ag.totalTokens || hist.totalTokens || 0) || 0;
     const waits = waitsForSession(key, nativeId);
 
     const isBlank = !sid.startsWith('term-')
-      && isBlankUntitledSession({ ...ag, totalTokens, lastSubmitAtSec }, { hasPendingCard, holds, waits });
+      && isBlankUntitledSession({ ...ag, totalTokens: activityTokens, lastSubmitAtSec }, { hasPendingCard, holds, waits });
     // 已标记完结且因果水位未推进的会话转由历史承接，空页始终按当前打开状态展示。
     const doneRec = doneMap[key];
     if (!isBlank && doneRec && isUserIntentValid(doneRec, facts, { kind: 'done', nowSec })) {
@@ -1865,7 +1866,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
     const parsed = parseLastMessage(ag.lastAssistantMessage);
     const windowTokens = Number(ag.windowTokens || 0) || 0;
-    const ctxK = totalTokens > 0 ? Math.round(totalTokens / 1000) : 0;
+    const ctxK = contextTokens > 0 ? Math.round(contextTokens / 1000) : 0;
     const ctxMax = windowTokens > 0 ? Math.min(Math.round(windowTokens / 1000), 1000) : Math.trunc(CONTEXT_MAX_TOKENS / 1000);
 
     const heatSec = HEAT_WINDOW_SEC[agentNorm] || 300;
