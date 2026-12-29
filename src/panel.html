@@ -3136,7 +3136,7 @@ window.doFocus = async id => {
 };
 window.doTogglePin = async id => {
   closePopMenu();
-  const res = await req('zhixu.toggle_pin', { id });
+  const res = await req('zhixu.toggle_pin', { id }).catch(() => null);
   if (!res || res.ok === false) return toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '操作失败，请重试');
   toast(res?.pinned ? '已置顶此会话到最前' : '已取消置顶');
 };
@@ -3160,7 +3160,7 @@ window.doDefer = async (id, untilLabel) => {
       untilLabel,
       autoCompact,
       watermark: t?.watermark,
-    });
+    }).catch(() => null);
     if (!res || res.ok === false) {
       toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '推迟失败，请重试');
       return;
@@ -3188,7 +3188,7 @@ window.doMarkWaitSent = async id => {
   render();
   try {
     const task = (board.tasks || []).find(x => x.id === id);
-    const res = await req('zhixu.mark_wait_sent', { id, nativeId: task?.nativeId });
+    const res = await req('zhixu.mark_wait_sent', { id, nativeId: task?.nativeId }).catch(() => null);
     if (!res || res.ok === false || res.landed === false) {
       toast(res?.message || '标记已发出失败，请重试');
       return;
@@ -3221,7 +3221,7 @@ window.doMoveWait = async id => {
       tabClosed: Boolean(t?.tabClosed),
       autoCompact,
       watermark: t?.watermark,
-    });
+    }).catch(() => null);
     if (!res || res.ok === false) {
       toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '移入「等别人」失败，请重试');
       return;
@@ -3262,7 +3262,7 @@ window.doPullBack = async (id, clearWait) => {
       tabClosed: Boolean(t?.tabClosed),
       clearWait,
       watermark: t?.watermark || null,
-    });
+    }).catch(() => null);
     if (!res || res.ok === false) {
       if (typeof res?.message === 'string' && res.message.trim()) toast(res.message);
       else toast('移回待处理失败，请重试');
@@ -3291,7 +3291,7 @@ window.doCompact = async id => {
   render();
   toast('正在压缩上下文…');
   try {
-    const res = await req('zhixu.compact', { id, sessionId: t?.sessionId, engine: t?.engine, watermark: t?.watermark });
+    const res = await req('zhixu.compact', { id, sessionId: t?.sessionId, engine: t?.engine, watermark: t?.watermark }).catch(() => null);
     toast(res?.ok ? '已发送压缩指令' : '压缩失败，请检查会话状态');
   } finally {
     busyIds.delete(id);
@@ -3318,7 +3318,7 @@ function makeUndoSettleOpt(snapshot, { closedTab, keepClosing = false }){
         pullBack: true,
         allowAutoReopen: false,
         keepClosing,
-      });
+      }).catch(() => null);
       if (restored?.ok) {
         flashMoved(snapshot.id);
         const baseMsg = keepClosing ? '已撤销完结，放回看后可关' : '已撤销完结，放回待处理';
@@ -3344,7 +3344,7 @@ async function restoreProtected(item){
       title: item.title, providerTitle: item.providerTitle, ws: item.ws, wsPath: item.wsPath, workspaceId: item.workspaceId,
       agent: item.agent || item.engine, stillOpen: board.tasks?.some(t => t.id === item.id && !t.tabClosed),
       pullBack: true, keepClosing: false, allowAutoReopen: true,
-    });
+    }).catch(() => null);
     if (res?.ok && !res.tabStillClosed && res.mode !== 'pulled_back_no_focus') {
       flashMoved(item.id);
       toast('已恢复打开「' + item.title + '」');
@@ -3413,7 +3413,7 @@ window.doSettle = async id => {
       engine: t?.engine || '',
       tabClosed: Boolean(t?.tabClosed),
       watermark: t?.watermark || null,
-    });
+    }).catch(() => ({ ok: false, message: '完结结果未确认，请刷新后核对' }));
     if (!res || res.ok === false) {
       toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '完结失败，请重试');
       return;
@@ -3478,14 +3478,14 @@ window.doOpenArchived = async (id, forceReopen = false) => {
 };
 window.submitDue = async id => {
   const val = document.getElementById('due-in-' + id)?.value.trim() || '';
-  const res = await req('zhixu.set_due', { id, dueText: val });
-  if (res?.ok === false) return toast('设置截止失败，请重试');
+  const res = await req('zhixu.set_due', { id, dueText: val }).catch(() => null);
+  if (!res || res.ok === false) return toast('设置截止失败，请重试');
   customDueTaskId = null;
   render();
   toast(val ? `已设置截止：${val}` : '已取消截止');
 };
 window.doCand = async (id, decision) => {
-  const res = await req('zhixu.decide_candidate', { id, decision });
+  const res = await req('zhixu.decide_candidate', { id, decision }).catch(() => null);
   toast(res?.ok ? (decision === 'go' ? '已查重加入日历' : '已划掉待确认会议') : '处理失败，请重试');
 };
 window.joinMeeting = async (url, title) => {
@@ -3500,11 +3500,13 @@ window.joinMeetingById = async id => {
   await window.joinMeeting(m.link, m.title);
 };
 window.doHideMeeting = async (id, end, title) => {
-  await req('zhixu.hide_meeting', { id, end, title });
+  const res = await req('zhixu.hide_meeting', { id, end, title }).catch(() => null);
+  if (!res || res.ok === false) return toast('隐藏日程失败，请重试');
   toast(`已不再显示「${title || '该日程'}」`, {
     label: '撤销',
     onClick: async () => {
-      await req('zhixu.unhide_meeting', { id });
+      const res = await req('zhixu.unhide_meeting', { id }).catch(() => null);
+      if (!res || res.ok === false) return toast('恢复日程失败，请重试');
       toast('已恢复显示该日程');
     },
   });
@@ -3514,7 +3516,11 @@ window.doHideMeetingById = async id => {
   if (!m) return;
   await window.doHideMeeting(m.id, m.end, m.title);
 };
-window.doRestoreMeetings = async () => { await req('zhixu.restore_meetings', {}); toast('已恢复全部隐藏日程'); };
+window.doRestoreMeetings = async () => {
+  const res = await req('zhixu.restore_meetings', {}).catch(() => null);
+  if (!res || res.ok === false) return toast('恢复隐藏日程失败，请重试');
+  toast('已恢复全部隐藏日程');
+};
 window.toggleIdeaExpand = id => {
   ideaPicker = null;
   if (ideaExpandedId === id) {
@@ -3599,7 +3605,7 @@ window.selectIdeaPickerVal = async (val, label) => {
     return;
   }
   const payload = p.kind === 'ws' ? { id: p.id, folder: val } : { id: p.id, category: val };
-  const res = await req('zhixu.update_idea', payload);
+  const res = await req('zhixu.update_idea', payload).catch(() => null);
   if (!res || res.ok === false) {
     toast(res?.message || '更新失败，请重试');
     return;
@@ -3611,14 +3617,14 @@ window.doSaveIdeaTime = async id => {
   if (!raw) return doClearIdeaTime(id);
   const parsed = parseIdeaTimeClient(raw);
   if (!parsed.ok) return toast(parsed.reason === 'past' ? '时间已过，请换个未来时间' : '没看懂提醒时间，请换个写法');
-  const res = await req('zhixu.update_idea', { id, wakeAt: parsed.ts });
+  const res = await req('zhixu.update_idea', { id, wakeAt: parsed.ts }).catch(() => null);
   if (!res || res.ok === false) return toast(res?.message || '设定时失败，请重试');
   ideaDrawerMode = '';
   renderIdeaModalList();
   toast(`已设为 ${parsed.label} 亮灯提醒`);
 };
 window.doClearIdeaTime = async id => {
-  const res = await req('zhixu.update_idea', { id, clearWake: true });
+  const res = await req('zhixu.update_idea', { id, clearWake: true }).catch(() => null);
   if (!res || res.ok === false) return toast(res?.message || '清除定时失败');
   ideaDrawerMode = '';
   renderIdeaModalList();
@@ -3627,7 +3633,7 @@ window.doClearIdeaTime = async id => {
 window.doSaveIdeaContent = async id => {
   const title = ideaEditTitle.trim();
   if (!title) return toast('标题不能为空');
-  const res = await req('zhixu.update_idea', { id, title, context: ideaEditBody.trim() });
+  const res = await req('zhixu.update_idea', { id, title, context: ideaEditBody.trim() }).catch(() => null);
   if (!res || res.ok === false) return toast(res?.message || '保存失败，请重试');
   ideaDrawerMode = '';
   renderIdeaModalList();
@@ -3635,7 +3641,8 @@ window.doSaveIdeaContent = async id => {
 };
 window.doPromoteIdea = async id => {
   const item = (board.notes || []).find(x => x.id === id);
-  const res = await req('zhixu.promote_idea', { id });
+  const res = await req('zhixu.promote_idea', { id })
+    .catch(() => ({ ok: false, message: '新会话结果未确认，请刷新后核对' }));
   if (!res || res.ok === false) {
     return toast(res?.message || res?.error || '启动新会话失败，灵感与背景已原样保留');
   }
@@ -3650,7 +3657,7 @@ window.doPromoteIdeaById = async id => {
   await window.doPromoteIdea(id);
 };
 window.doCompleteIdea = async id => {
-  const res = await req('zhixu.complete_idea', { id, reason: '已手动标记处理' });
+  const res = await req('zhixu.complete_idea', { id, reason: '已手动标记处理' }).catch(() => null);
   if (!res || res.ok === false) return toast(res?.message || '标记已处理失败');
   if (ideaExpandedId === id) {
     ideaExpandedId = null;
@@ -3662,7 +3669,7 @@ window.doCompleteIdea = async id => {
   });
 };
 window.doRestoreIdea = async id => {
-  const res = await req('zhixu.restore_idea', { id });
+  const res = await req('zhixu.restore_idea', { id }).catch(() => null);
   if (!res || res.ok === false) return toast(res?.message || '放回失败');
   toast('已放回灵感池', {
     label: '撤销',
@@ -3880,7 +3887,7 @@ document.getElementById('idea-quick-form')?.addEventListener('submit', async e =
     ...(context ? { context } : {}),
     folder: ws?.path || '',
     ...(wakeTs > 0 ? { wakeAt: wakeTs } : {}),
-  });
+  }).catch(() => null);
   if (!res || res.ok === false) return toast(res?.message || '记录失败，请重试');
   textEl.value = '';
   ideaQuickTimeText = '';

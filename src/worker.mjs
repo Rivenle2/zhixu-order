@@ -2,6 +2,7 @@ import {
   createLiveStatusRegistry, detectBidirectionalWorkspaceMismatches, enrichChatWithLiveStatus, extractStructuredSid,
 } from './live_status_registry.mjs';
 import { createInterface } from 'node:readline';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createWorkspaceRegistry, normalizeWorkspacePath, sameWorkspace, toHostWorkspaceId } from './workspace_id.mjs';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -1561,6 +1562,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   let debounceDueAt = 0;
   let queuedForcePost = false;
   let inFlight = null;
+  const refreshContext = new AsyncLocalStorage();
   let pendingRefresh = false;
   let pendingForcePost = false;
   let lastSnapshot = null;
@@ -1768,27 +1770,35 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     }, Math.max(0, targetDue - Date.now()));
   }
 
+  function queueRefreshAfterFlight(forcePost) {
+    pendingRefresh = true;
+    if (forcePost) pendingForcePost = true;
+  }
+
   async function requestRefresh(reason = 'event', forcePost = false) {
     if (reason === 'cmd.refresh') manualHydrationRequested = true;
     if (inFlight) {
-      pendingRefresh = true;
-      if (forcePost) pendingForcePost = true;
+      queueRefreshAfterFlight(forcePost);
+      if (refreshContext.getStore() === inFlight) {
+        orca.log?.(`zhixu-order: deferred reentrant refresh (${reason})`);
+        return lastSnapshot;
+      }
       return inFlight;
     }
-    inFlight = (async () => {
-      try {
-        return await collectSnapshot(reason, forcePost);
-      } finally {
-        inFlight = null;
-        if (pendingRefresh) {
-          const nextForce = pendingForcePost;
-          pendingRefresh = false;
-          pendingForcePost = false;
-          scheduleDebouncedRefresh('coalesced', reviewFlow.state === 'ACTIVE' ? 25 : (nextForce ? 60 : 140), { forcePost: nextForce, priority: nextForce });
-        }
+    // Publish the promise before collection can call back into a refresh entry point.
+    const flight = Promise.resolve().then(() =>
+      refreshContext.run(flight, () => collectSnapshot(reason, forcePost))
+    ).finally(() => {
+      inFlight = null;
+      if (pendingRefresh) {
+        const nextForce = pendingForcePost;
+        pendingRefresh = false;
+        pendingForcePost = false;
+        scheduleDebouncedRefresh('coalesced', reviewFlow.state === 'ACTIVE' ? 25 : (nextForce ? 60 : 140), { forcePost: nextForce, priority: nextForce });
       }
-    })();
-    return inFlight;
+    });
+    inFlight = flight;
+    return flight;
   }
 
   async function collectSnapshot(reason = 'event', forcePost = false) {
@@ -2128,7 +2138,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           ...(Array.isArray(profileRes.openTabIds) ? profileRes.openTabIds : []),
         ]);
         hasHealthyOpenBaseline = true;
-        scheduleAutoCloseWaits(snap.tasks, nowMs);
+        // The background close may need to await a fresh snapshot of its own.
+        refreshContext.exit(() => scheduleAutoCloseWaits(snap.tasks, nowMs));
       }
       recordDecisionTrail(paths.trailFile, trailFingerprints, snap.tasks, snap.generatedAt, mismatches);
       if (snap.meetingsStale && (nowMs - lastMeetingsTriggerAt) > 120_000) {
@@ -2145,7 +2156,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       scheduleAlarm(snap.nextAlarmMs);
       if (['next', 'origin', 'top_me'].includes(reviewPlan?.action)) {
         // 聚焦在本轮采集退出后执行，避免占住 inFlight。
-        setImmediate(() => { void executeReviewAdvance(reviewPlan, focusSeqAtRead); });
+        refreshContext.exit(() => setImmediate(() => { void executeReviewAdvance(reviewPlan, focusSeqAtRead); }));
       } else if (reviewPlan?.action === 'cleared' || reviewPlan?.action === 'brake') {
         if (reviewFlow === reviewPlan.flow) {
           orca.panels.post('review.step', sanitizeJsonValue({
@@ -2329,7 +2340,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       paths,
       showNotification: (payload) => orca.host.call('notifications.show', payload),
       memorySet: notifyingIdeaKeys,
-      refreshFn: (reason, force) => requestRefresh(reason, force),
+      refreshFn: (reason, force) => {
+        if (inFlight) {
+          queueRefreshAfterFlight(force);
+          return;
+        }
+        scheduleDebouncedRefresh(reason, 0, { forcePost: Boolean(force), priority: true });
+      },
     });
   }
 
@@ -3907,6 +3924,10 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   async function refreshFreshSnapshot(reason) {
     while (inFlight) {
+      if (refreshContext.getStore() === inFlight) {
+        store.profileCache.wsRev = -1;
+        return requestRefresh(reason, true);
+      }
       await inFlight.catch(() => {});
     }
     store.profileCache.wsRev = -1;
