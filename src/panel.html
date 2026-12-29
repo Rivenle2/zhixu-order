@@ -121,8 +121,8 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
   background:var(--field-bg);box-shadow:var(--field-edge);outline:none;width:100%;min-width:0;
   transition:background var(--ease),box-shadow var(--ease);
 }
-.zm-field:focus{background:var(--surface);box-shadow:0 0 0 2px var(--accent)}
-.zm-field::placeholder{color:var(--faint)}
+.zm-field:focus,#search-wrap:focus-within{background:var(--surface);box-shadow:0 0 0 2px var(--accent)}
+.zm-field::placeholder,#session-search::placeholder{color:var(--faint)}
 
 .zm-dot{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--ink-2);white-space:nowrap}
 .zm-dot.ok{color:var(--ok)}
@@ -147,17 +147,34 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
 .zx-logo{width:22px;height:22px;flex:none;display:block;filter:drop-shadow(0 1px 1px var(--line))}
 .zx-brand h1{margin:0;font-size:14.5px;line-height:18px;font-weight:650;letter-spacing:.02em;white-space:nowrap}
 .zx-search-wrap{position:relative;flex:1;min-width:80px}
-.zx-search-wrap input{padding-left:26px;padding-right:8px}
-.zx-search-wrap.has-val input{padding-right:24px}
+.archive-search-bar .zm-field{padding-left:26px;padding-right:8px}
 .zx-search-wrap input[type="search"]::-webkit-search-cancel-button{display:none;-webkit-appearance:none}
-.zx-search-ico{position:absolute;left:8.5px;top:50%;transform:translateY(-50%);color:var(--faint);pointer-events:none;display:inline-flex}
-.zx-search-clear{
-  position:absolute;right:4px;top:50%;transform:translateY(-50%);
-  width:20px;height:20px;padding:0;border:0;border-radius:var(--r-pill);background:transparent;
-  color:var(--muted);display:none;place-items:center;cursor:pointer;transition:background var(--press),color var(--press);
+.zx-search-ico{color:var(--faint);display:inline-flex;flex:none}
+.archive-search-bar .zx-search-ico{position:absolute;left:8.5px;top:50%;transform:translateY(-50%);pointer-events:none}
+#search-wrap{display:flex;align-items:center;gap:2px;padding:0 3px 0 8px;min-width:0}
+#session-search{
+  flex:1;min-width:44px;height:100%;padding:0;border:0;outline:none;background:transparent;
+  -webkit-appearance:none;appearance:none;
 }
-.zx-search-wrap.has-val .zx-search-clear{display:inline-grid}
-.zx-search-clear:hover{background:var(--fill);color:var(--ink)}
+.search-divider{flex:0 0 1px;height:13px;background:var(--hair)}
+.search-action{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  width:20px;height:20px;padding:0;border:0;border-radius:var(--r-pill);background:transparent;
+  color:var(--muted);cursor:pointer;transition:background var(--press),color var(--press);
+}
+.search-action:hover{background:var(--fill);color:var(--ink)}
+.search-action:focus-visible{outline-offset:0}
+.ws-trigger{width:22px;height:22px}
+.ws-trigger.selected{
+  flex:0 1 auto;min-width:0;width:auto;max-width:82px;padding:0 6px;gap:3px;font-size:11.5px;
+  background:var(--accent-soft);color:var(--accent-text);font-weight:650;
+}
+.ws-trigger.selected:hover{background:color-mix(in srgb,var(--accent) 18%,transparent)}
+#ws-clear{color:var(--accent-text)}
+@media (max-width:310px){
+  .zx-brand h1{display:none}
+  .zx-top-row{gap:4px}
+}
 .zx-tools{display:flex;align-items:center;gap:5px;flex:none}
 #btn-ideas{
   position:relative;gap:4.5px;padding:0 9.5px;color:var(--ink-2);
@@ -193,14 +210,10 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
   #btn-ideas:is(.has-soon,.has-due,.has-overdue):enabled:hover .idea-light{transform:translateY(-1px)}
 }
 
-/* 聚焦或输入搜索时自动露出的工作区筛选条 */
-#ws-chips-bar:empty{display:none}
-#ws-chips-bar{display:flex;align-items:center;gap:8px;min-width:0}
-.ws-trigger{min-width:0;max-width:100%}
-.ws-trigger.selected,.ws-menu [aria-checked="true"] .ico{color:var(--accent-text)}
-.ws-trigger.selected,.ws-menu [aria-checked="true"]{font-weight:650}
+.ws-menu [aria-checked="true"] .ico{color:var(--accent-text)}
+.ws-menu [aria-checked="true"]{font-weight:650}
 .ws-trigger span,.ws-menu span,.ws-menu small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ws-trigger .ico,#ws-chips-bar .ws-clear,.ws-menu .ico{flex:none}
+.ws-menu .ico{flex:none}
 
 /* 顶栏 3 意图分段切换：现在 / 日程 / 历史 */
 .outliner-tabs,.search-sort{
@@ -460,8 +473,8 @@ mark.hl{color:inherit;background:color-mix(in srgb,var(--accent) 22%,transparent
   background:var(--glass-float);-webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
   box-shadow:var(--shadow-2),var(--float-rim);display:grid;gap:2px;transform-origin:50% 0;
 }
-.pop-menu.ws-menu{max-height:240px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,auto)}
-.ws-menu:has(input){grid-template-rows:auto auto auto auto minmax(0,auto)}
+.pop-menu.ws-menu{display:flex;flex-direction:column;max-height:240px}
+.ws-menu > :not(.ws-options){flex:none}
 .ws-menu .zm-field{margin-bottom:4px}
 .ws-menu .pop-item{min-width:0}
 .ws-menu .pop-item span{margin-right:auto}
@@ -686,6 +699,7 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
 .empty-state{padding:16px 12px;text-align:center;color:var(--muted);font-size:12px}
 
 @media (max-width:348px){
+  #btn-ideas{padding:0 6px;gap:3px}
   .task-drawer{padding:8px 9px 9px}
   .task-actions{gap:4px}
   .task-actions .zm-btn.sm{height:25px;padding:0 6.5px;font-size:11px;gap:2.5px}
@@ -747,12 +761,21 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
         <h1>知序</h1>
       </div>
 
-      <div class="zx-search-wrap" id="search-wrap">
-        <span class="zx-search-ico">
+      <div class="zx-search-wrap zm-field" id="search-wrap">
+        <label class="zx-search-ico" for="session-search" aria-hidden="true">
           <svg class="ico xs" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        </span>
-        <input type="search" id="session-search" class="zm-field" placeholder="搜索" aria-label="搜索会话">
-        <button type="button" class="zx-search-clear" id="search-clear" aria-label="清空搜索" title="清空搜索">
+        </label>
+        <input type="search" id="session-search" placeholder="搜索" aria-label="搜索会话">
+        <button type="button" class="search-action" id="search-clear" aria-label="清空搜索词" title="清空搜索词" hidden>
+          <svg class="ico xxs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+        <span class="search-divider" aria-hidden="true"></span>
+        <button type="button" class="search-action ws-trigger" id="ws-filter-btn" data-pop-trigger="workspace"
+          title="按工作区筛选" aria-label="按工作区筛选" aria-haspopup="menu" aria-expanded="false" onclick="toggleWorkspaceMenu()">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <span id="ws-filter-label"></span>
+        </button>
+        <button type="button" class="search-action" id="ws-clear" aria-label="清除工作区筛选" title="清除工作区筛选" onclick="onWsChange('__all__')" hidden>
           <svg class="ico xxs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -784,8 +807,6 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
         </button>
       </div>
     </div>
-
-    <div id="ws-chips-bar"></div>
 
     <nav class="outliner-tabs" id="outliner-tabs" role="tablist" aria-label="知序导航">
       <button type="button" class="ol-tab" role="tab" data-tab="now" aria-selected="true">
@@ -946,7 +967,6 @@ let expandedId = null;
 let openMenu = null; // { kind, id?, triggerKey?, pinnedBottom?, x?, y? }
 let customDueTaskId = null;
 let searchQ = '';
-let searchFocused = false;
 let archiveQ = '';
 let wsFilter = '__all__';
 let archiveComposing = false;
@@ -1207,7 +1227,6 @@ function matchWsFilter(ws){
 
 let lastMainHtml = '';
 let lastMainMode = '';
-let lastWsBarHtml = '';
 let lastSectionHtml = {};
 
 function primeKeyedListCache(root){
@@ -1412,8 +1431,7 @@ function render(){
     b.tabIndex = selected ? 0 : -1;
   });
 
-  // 聚焦搜索或有筛选条件时，在顶栏内轻露工作区筛选条
-  renderWorkspaceBar();
+  renderWorkspaceTrigger();
   if (searchQ.trim() && wsFilter !== '__all__') {
     const scope = searchWorkspaceFilter();
     if (scope.wsFilter !== deepSearch.scope?.wsFilter || scope.wsPath !== deepSearch.scope?.wsPath) {
@@ -1443,8 +1461,7 @@ function render(){
     }
   }
 
-  const searchWrap = document.getElementById('search-wrap');
-  if (searchWrap) searchWrap.classList.toggle('has-val', Boolean(searchQ.trim()));
+  document.getElementById('search-clear').hidden = !searchQ;
 
   if (document.getElementById('note-modal')?.classList.contains('open')) {
     renderIdeaModalList();
@@ -1816,19 +1833,17 @@ function workspaceOptions(){
   return options;
 }
 
-function renderWorkspaceBar(){
-  const bar = document.getElementById('ws-chips-bar');
-  const opened = openMenu?.kind === 'workspace';
+function renderWorkspaceTrigger(){
+  const button = document.getElementById('ws-filter-btn');
   const selected = wsFilter !== '__all__';
-  const label = !selected ? '全部工作区' : wsFilter === '__current__' ? '当前工作区' : workspaceLabel(wsFilter);
-  const visible = searchFocused || searchQ.trim() || selected || opened;
-  const html = visible ? `<button type="button" class="zm-btn sm ws-trigger${selected ? ' selected' : ''}" data-pop-trigger="workspace" aria-haspopup="menu" onmousedown="event.preventDefault()" onclick="toggleWorkspaceMenu()">${I.folderXs}<span>${esc(label)}</span>${I.chev}</button>
-    ${selected ? '<button type="button" class="zm-btn sm ws-clear" aria-label="清除工作区筛选" onclick="onWsChange(\'__all__\')">清除</button>' : ''}` : '';
-  if (html !== lastWsBarHtml) {
-    bar.innerHTML = html;
-    lastWsBarHtml = html;
-  }
-  bar.firstElementChild?.setAttribute('aria-expanded', String(opened));
+  const name = !selected ? '' : wsFilter === '__current__' ? '当前区' : workspaceLabel(wsFilter);
+  const label = document.getElementById('ws-filter-label');
+  if (label.textContent !== name) label.textContent = name;
+  button.classList.toggle('selected', selected);
+  button.title = selected ? '按工作区筛选，已选' + name : '按工作区筛选';
+  button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-expanded', String(openMenu?.kind === 'workspace'));
+  document.getElementById('ws-clear').hidden = !selected;
 }
 
 function workspaceMenuHtml(){
@@ -2839,7 +2854,7 @@ function renderPortalMenu(animate = false){
       positionPopMenu(layer.firstElementChild);
       return;
     }
-    renderWorkspaceBar();
+    renderWorkspaceTrigger();
   }
   const html = workspace ? workspaceMenuHtml() : buildPortalMenuHtml(openMenu);
   if (!html) {
@@ -2923,7 +2938,7 @@ function closePopMenu(restoreFocus = false){
   const layer = document.getElementById('portal-layer');
   if (layer) layer.innerHTML = '';
   if (prev?.kind === 'workspace') {
-    renderWorkspaceBar();
+    renderWorkspaceTrigger();
     if (restoreFocus) document.querySelector('.ws-trigger')?.focus({preventScroll:true});
     return;
   }
@@ -2967,7 +2982,7 @@ window.toggleWorkspaceMenu = () => {
   if (openMenu?.kind === 'workspace') return closePopMenu();
   closePopMenu();
   openMenu = { kind: 'workspace', triggerKey: 'workspace' };
-  renderWorkspaceBar();
+  renderWorkspaceTrigger();
   renderPortalMenu(true);
 };
 window.onWsChange = v => {
@@ -2981,14 +2996,6 @@ window.onArchiveSearch = v => {
   archiveQ = v;
   scheduleHistorySearch(historySearch, v);
   render();
-};
-window.clearSearchFilter = () => {
-  searchQ = '';
-  wsFilter = '__all__';
-  scheduleHistorySearch(deepSearch, '');
-  searchInput.value = '';
-  render();
-  searchInput.focus({preventScroll:true});
 };
 window.toggleFold = k => {
   openFolds[k] = !openFolds[k];
@@ -3754,16 +3761,15 @@ window.doDeleteIdea = async id => {
 
 /* 顶栏直接输入搜索框事件 */
 const searchInput = document.getElementById('session-search');
-document.getElementById('search-clear').addEventListener('click', () => clearSearchFilter());
-searchInput.addEventListener('focus', () => { searchFocused = true; renderWorkspaceBar(); });
-const workspaceBar = document.getElementById('ws-chips-bar');
-function leaveSearchBar(e){
-  searchFocused = e.relatedTarget === searchInput;
-  // 点到下一行时等点击落下再收起，避免目标在按下和松开之间移位。
-  if (!workspaceBar.contains(e.relatedTarget)) setTimeout(renderWorkspaceBar, 120);
+function clearSearchFilter({ clearWorkspace = false } = {}){
+  searchInput.value = '';
+  searchQ = '';
+  if (clearWorkspace) wsFilter = '__all__';
+  scheduleHistorySearch(deepSearch, '');
+  render();
+  searchInput.focus({preventScroll:true});
 }
-workspaceBar.addEventListener('focusout', leaveSearchBar);
-searchInput.addEventListener('blur', leaveSearchBar);
+document.getElementById('search-clear').addEventListener('click', () => clearSearchFilter());
 function updateTopSearch(){
   if (searchQ === searchInput.value) return;
   searchQ = searchInput.value;
@@ -3999,7 +4005,7 @@ document.addEventListener('keydown', e => {
     else if (customDueTaskId) { customDueTaskId = null; render(); }
     else if (expandedId && !e.target.matches('input')) toggleDrawer(expandedId);
     else if (searchQ || wsFilter !== '__all__') {
-      clearSearchFilter();
+      clearSearchFilter({ clearWorkspace: true });
     }
     return;
   }
