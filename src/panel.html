@@ -430,6 +430,11 @@ button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:va
 .list-desc{font-size:12px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .list-sub{font-size:11.5px;color:var(--faint);margin-top:2px;display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .list-ops{display:flex;align-items:center;gap:5px;flex:none}
+.search-sort{margin-left:auto;display:inline-flex;gap:3px;flex:none}
+.search-status{padding:7px 10px;text-align:center;color:var(--muted);font-size:11.5px}
+.search-snippet{color:var(--muted);font-size:11.5px;line-height:1.45;overflow-wrap:anywhere}
+.search-snippet.preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:4px}
+mark.hl{color:inherit;background:color-mix(in srgb,var(--accent) 22%,transparent);border-radius:2px}
 .archive-search-bar{padding:8px 10px;border-bottom:1px solid var(--hair);background:var(--surface)}
 
 .zen-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--r-l);padding:24px 16px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:6px}
@@ -738,7 +743,7 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
         <span class="zx-search-ico">
           <svg class="ico xs" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         </span>
-        <input type="search" id="session-search" class="zm-field" placeholder="搜标题、摘要、人名…" aria-label="搜索会话">
+        <input type="search" id="session-search" class="zm-field" placeholder="搜会话、正文、灵感（不限时间）…" aria-label="搜索会话">
         <button type="button" class="zx-search-clear" id="search-clear" aria-label="清空搜索" title="清空搜索">
           <svg class="ico xxs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
@@ -936,6 +941,10 @@ let searchQ = '';
 let searchFocused = false;
 let archiveQ = '';
 let wsFilter = '__all__';
+let archiveComposing = false;
+const deepSearch = newSearchState();
+const historySearch = newSearchState();
+const olderHistory = { items: [], offset: 0, hasMore: true, pending: false, message: '' };
 // 等别人回默认展开，其他组默认收起，刷新清单时保留折叠状态
 let openFolds = { review: false, wait: true, waitAged: false, ai: false, defer: false };
 let toastTimer = null;
@@ -1397,6 +1406,12 @@ function render(){
 
   // 聚焦搜索或有筛选条件时，在顶栏内轻露工作区筛选条
   const wsBar = document.getElementById('ws-chips-bar');
+  if (searchQ.trim() && wsFilter !== '__all__') {
+    const scope = searchWorkspaceFilter();
+    if (scope.wsFilter !== deepSearch.scope?.wsFilter || scope.wsPath !== deepSearch.scope?.wsPath) {
+      scheduleHistorySearch(deepSearch, searchQ);
+    }
+  }
   let nextWsBarHtml = '';
   if (searchFocused || searchQ.trim() || wsFilter !== '__all__') {
     const wsList = [...new Set(tasks.map(t => t.ws).filter(Boolean))];
@@ -1422,7 +1437,7 @@ function render(){
   const isFiltering = Boolean(searchQ.trim()) || wsFilter !== '__all__';
   if (!isFiltering && activeTab === 'now') {
     patchNowSections(mainEl, renderNowSections(me, toReview));
-  } else {
+  } else if (!archiveComposing) {
     const nextMode = isFiltering ? 'search' : activeTab;
     const nextHtml = isFiltering
       ? renderSearchResults()
@@ -1756,74 +1771,240 @@ function renderSchedule(){
   return html;
 }
 
+function searchTokens(query){
+  return [...new Set(String(query || '').toLowerCase().split(/\s+/u).filter(Boolean))];
+}
+
+function searchMatches(query, ...fields){
+  const values = fields.map(value => String(value || '').toLowerCase());
+  return searchTokens(query).every(token => values.some(value => value.includes(token)));
+}
+
+function highlightSearch(value, query, indexed = false){
+  const pattern = searchTokens(query).sort((a,b) => b.length - a.length)
+    .map(token => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const source = String(value || '');
+  const pieces = indexed ? source.split(/(\[\[[\s\S]*?\]\])/g) : [source];
+  return pieces.map((part, i) => {
+    if (i % 2) return '<mark class="hl">' + esc(part.slice(2, -2)) + '</mark>';
+    if (!pattern) return esc(part);
+    return part.split(new RegExp('(' + pattern + ')', 'giu')).map((piece, j) =>
+      j % 2 ? '<mark class="hl">' + esc(piece) + '</mark>' : esc(piece)).join('');
+  }).join('');
+}
+
+function historyTime(ts, exact = false){
+  if (!ts) return '';
+  const when = new Date(ts * 1000);
+  const now = new Date();
+  if (!exact && now - when < 7 * 86400000) return relTime(ts);
+  const pad = n => String(n).padStart(2, '0');
+  const day = pad(when.getMonth() + 1) + '-' + pad(when.getDate());
+  if (exact) return when.getFullYear() + '-' + day + ' ' + pad(when.getHours()) + ':' + pad(when.getMinutes()) + ':' + pad(when.getSeconds());
+  return when.getFullYear() === now.getFullYear() ? day : when.getFullYear() + '-' + day;
+}
+
+function searchWorkspaceFilter(){
+  if (wsFilter !== '__current__') {
+    const selected = (board.tasks || []).find(task => task.ws === wsFilter);
+    return { wsFilter, wsPath: selected?.wsPath || '' };
+  }
+  const current = (board.tasks || []).find(task => task.id === activeTaskId);
+  return { wsFilter: current?.workspaceId || current?.ws || '__all__', wsPath: current?.wsPath || '' };
+}
+
+function matchesItemWorkspace(item){
+  if (wsFilter === '__all__') return true;
+  const current = (board.tasks || []).find(task => task.id === activeTaskId);
+  const workspace = item.ws || item.wsName || '';
+  if (workspace && matchWsFilter(workspace)) return true;
+  const folder = item.wsPath || item.folder || '';
+  const root = searchWorkspaceFilter().wsPath;
+  const repoRoot = value => value.split(/\/(?:\.claude\/worktrees|\.worktrees|\.orca\/worktrees)\//)[0];
+  const shortName = wsFilter === '__current__' ? current?.ws : wsFilter;
+  return Boolean(folder && (root && (folder === root || folder.startsWith(root + '/') || repoRoot(folder) === repoRoot(root))
+    || shortName && (repoRoot(folder).endsWith('/' + shortName) || folder.split('/').includes(shortName))));
+}
+
+function findArchivedItem(id){
+  const original = (board.archivedSessions || []).find(item => item.id === id);
+  const searched = [deepSearch, historySearch].flatMap(state => state.items).find(item => item.id === id);
+  if (original?.stillOpen) return original;
+  return searched || (olderHistory.items.find(item => item.id === id)) || original;
+}
+
+function mergeHistoryRows(...groups){
+  return [...new Map(groups.flat().map(item => [item.id, item])).values()];
+}
+
+function newSearchState(){
+  return { items: [], activeSnippets: {}, sort: 'relevance', timer: null, searchReqSeq: 0, pending: false,
+    nextCursor: '', hasMore: false, message: '', scope: null };
+}
+
+function scheduleHistorySearch(state, rawQuery, immediate = false){
+  clearTimeout(state.timer);
+  const seq = ++state.searchReqSeq;
+  const query = rawQuery.trim();
+  const scope = state === deepSearch ? searchWorkspaceFilter() : { wsFilter: '__all__', wsPath: '' };
+  Object.assign(state, { items: [], activeSnippets: {}, pending: Boolean(query), query, scope,
+    nextCursor: '', hasMore: false, message: '' });
+  if (query) state.timer = setTimeout(() => runHistorySearch(state, seq), immediate ? 0 : 220);
+}
+
+async function runHistorySearch(state, seq, cursor = ''){
+  state.pending = true;
+  const res = await req('zhixu.search_history', { query: state.query, sort: state.sort,
+    ...state.scope, cursor, limit: 30 }).catch(() => null);
+  if (seq !== state.searchReqSeq) return;
+  state.pending = false;
+  if (res?.ok) {
+    const updates = new Map((res.updates || []).map(item => [item.id, item]));
+    state.items = mergeHistoryRows(state.items.map(item => {
+      const supplement = updates.get(item.id);
+      return supplement ? { ...item, snippet: supplement.snippet || item.snippet,
+        role: supplement.role || item.role, timestamp: supplement.timestamp || item.timestamp,
+        resumeCommand: supplement.resumeCommand || item.resumeCommand } : item;
+    }), res.items || []);
+    if (state.sort === 'newest') state.items.sort((a,b) => b.archivedAt - a.archivedAt);
+    else state.items.sort((a,b) => b.relevance - a.relevance || b.archivedAt - a.archivedAt);
+    state.activeSnippets = { ...state.activeSnippets, ...res.activeSnippets };
+    state.nextCursor = res.nextCursor || '';
+    state.hasMore = Boolean(res.hasMore && state.nextCursor);
+  }
+  state.message = res?.message || (res?.ok ? '' : '暂时无法搜索正文，请重试。');
+  render();
+}
+
+window.onSearchSort = (place, sort) => {
+  const state = place === 'history' ? historySearch : deepSearch;
+  if (sort === state.sort) return;
+  state.sort = sort;
+  scheduleHistorySearch(state, place === 'history' ? archiveQ : searchQ, true);
+  render();
+};
+window.moreSearchResults = place => {
+  const state = place === 'history' ? historySearch : deepSearch;
+  if (state.pending || !state.nextCursor) return;
+  void runHistorySearch(state, state.searchReqSeq, state.nextCursor);
+  render();
+};
+
+window.loadOlderHistory = async () => {
+  if (olderHistory.pending || !olderHistory.hasMore) return;
+  olderHistory.pending = true;
+  olderHistory.message = '';
+  render();
+  const res = await req('zhixu.load_more_history', { offset: olderHistory.offset, limit: 50 }).catch(() => null);
+  olderHistory.pending = false;
+  if (res?.ok) {
+    olderHistory.items = mergeHistoryRows(olderHistory.items, res.items || []);
+    olderHistory.offset = res.nextOffset;
+    olderHistory.hasMore = res.hasMore;
+  }
+  olderHistory.message = res?.message || (res?.ok ? '' : '暂时无法加载已关会话，请重试。');
+  render();
+};
+
+function searchSortButtons(state, place){
+  return '<span class="search-sort" role="group" aria-label="搜索结果排序">' +
+    [['relevance', '相关度'], ['newest', '最新']].map(([key, label]) =>
+      '<button type="button" class="ws-chip ' + (state.sort === key ? 'on' : '') +
+      '" aria-pressed="' + (state.sort === key) + '" onclick="onSearchSort(\'' + place + '\',\'' + key + '\')">' + label + '</button>'
+    ).join('') + '</span>';
+}
+
+function searchFooter(state, place){
+  return (state.message ? '<div class="search-status" role="status">' + esc(state.message) + '</div>' : '') +
+    (state.hasMore || state.pending
+      ? '<div class="search-status"><button type="button" class="zm-btn xs" ' + (state.pending ? 'disabled' : '') +
+        ' onclick="moreSearchResults(\'' + place + '\')">' + (state.pending ? '搜索中…' : '加载更多') + '</button></div>' : '');
+}
+
+function matchesArchiveQuery(item, query){
+  return searchMatches(query, item.title, item.providerTitle, item.ws, item.wsPath, item.engine);
+}
+
+function matchingArchiveRows(state, query, scoped = false){
+  const archived = board.archivedSessions || [];
+  const keptIds = new Set(archived.filter(item => item.stillOpen).map(item => item.id));
+  const cached = archived.filter(item => !item.stillOpen &&
+    (!scoped || matchesItemWorkspace(item)) && matchesArchiveQuery(item, query));
+  if (!query && scoped) return cached;
+  const closed = state.items.filter(item => !item.stillOpen && !keptIds.has(item.id));
+  if (!closed.length && !state.hasMore) return cached;
+  return closed;
+}
+
+function renderStillOpenHistory(stillOpenArchived, query = ''){
+  if (!stillOpenArchived.length) return '';
+  return `<div class="zx-sec">
+    <div class="zx-sec-head" title="你已完结这些事，标签页仍开着，可以单独关页。"><span class="zx-sec-l">${I.keptGroup}<span>已完结 · 标签仍在</span><span class="zx-sec-cnt">${stillOpenArchived.length}</span></span></div>
+    <div class="zx-card">
+      ${[...stillOpenArchived].sort((a,b) => b.archivedAt - a.archivedAt).map(a => {
+        const shortWs = (a.ws || '').split('/').pop() || 'dev';
+        return `<div class="list-row clickable" data-archived-id="${esc(a.id)}" onclick="doViewArchived(this.dataset.archivedId)">
+          <div class="list-main">
+            <div class="list-title"><span>${highlightSearch(a.title, query)}</span></div>
+            <div class="list-sub"><span data-rel-ts="${a.archivedAt || 0}">${esc(relTime(a.archivedAt))}</span><span>·</span><span>${esc(shortWs)}</span><span>·</span><span>${esc(a.engine)}</span></div>
+          </div>
+          <div class="list-ops">
+            <button type="button" class="zm-btn xs" onclick="event.stopPropagation();doOpenArchived(this.closest('[data-archived-id]').dataset.archivedId)">${I.undo}移回待处理</button>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>
+  </div>`;
+}
+
 function renderHistory(){
   const allArchived = board.archivedSessions || [];
   const stillOpenArchived = allArchived.filter(a => a.stillOpen);
-  const closedArchived = allArchived.filter(a => !a.stillOpen);
+  const closedArchived = mergeHistoryRows(allArchived.filter(a => !a.stillOpen), olderHistory.items)
+    .sort((a,b) => b.archivedAt - a.archivedAt);
 
-  let html = '';
-  if (stillOpenArchived.length) {
-    stillOpenArchived.sort((a, b) => b.archivedAt - a.archivedAt);
-    html += `<div class="zx-sec">
-      <div class="zx-sec-head" title="你已完结这些事，标签页仍开着，可以单独关页。"><span class="zx-sec-l">${I.keptGroup}<span>已完结 · 标签仍在</span><span class="zx-sec-cnt">${stillOpenArchived.length}</span></span></div>
-      <div class="zx-card">
-        ${stillOpenArchived.map(a => {
-          const shortWs = (a.ws || '').split('/').pop() || 'dev';
-          return `<div class="list-row clickable" onclick="doViewArchived('${esc(a.id)}')">
-            <div class="list-main">
-              <div class="list-title"><span>${esc(a.title)}</span></div>
-              <div class="list-sub"><span data-rel-ts="${a.archivedAt || 0}">${esc(relTime(a.archivedAt))}</span><span>·</span><span>${esc(shortWs)}</span><span>·</span><span>${esc(a.engine)}</span></div>
-            </div>
-            <div class="list-ops">
-              <button type="button" class="zm-btn xs" onclick="event.stopPropagation();doOpenArchived('${esc(a.id)}')">${I.undo}移回待处理</button>
-            </div>
-          </div>`;
-        }).join('')}
-      </div>
-    </div>`;
-  }
+  let html = archiveQ.trim() ? '' : renderStillOpenHistory(stillOpenArchived);
 
-  const q = archiveQ.trim().toLowerCase();
-  const filteredClosed = q
-    ? closedArchived.filter(a => [a.title, a.ws, a.engine].join(' ').toLowerCase().includes(q))
-    : closedArchived;
-
+  const q = archiveQ.trim();
+  const rows = q ? matchingArchiveRows(historySearch, q) : closedArchived;
   html += `<div class="zx-sec">
-    <div class="zx-sec-head"><span class="zx-sec-l">${I.history}<span>近 7 天已关会话</span><span class="zx-sec-cnt">${closedArchived.length}</span></span></div>
+    <div class="zx-sec-head"><span class="zx-sec-l">${I.history}<span>已关会话</span></span>${q ? searchSortButtons(historySearch, 'history') : ''}</div>
     <div class="zx-card">
-      ${closedArchived.length > 4 ? `<div class="archive-search-bar"><div class="zx-search-wrap"><span class="zx-search-ico">${I.search}</span><input type="search" id="archive-search" class="zm-field" value="${esc(archiveQ)}" oninput="if (!event.isComposing) onArchiveSearch(this.value)" placeholder="搜近 7 天已关会话…"></div></div>` : ''}
-      ${!filteredClosed.length ? `<div class="empty-state">${q ? '没有匹配的已关会话' : '近 7 天无已关会话'}</div>` : filteredClosed.map(renderClosedHistory).join('')}
+      <div class="archive-search-bar"><div class="zx-search-wrap"><span class="zx-search-ico">${I.search}</span><input type="search" id="archive-search" class="zm-field" value="${esc(archiveQ)}" oninput="if (!event.isComposing) onArchiveSearch(this.value)" aria-label="搜索已关会话" placeholder="搜全部历史与正文（不限时间）…"></div></div>
+      ${rows.length ? rows.map(a => renderClosedHistory(a, q)).join('') : (!q || !historySearch.pending ? `<div class="empty-state">${q ? '没有匹配的已关会话' : '暂无已关会话'}</div>` : '')}
+      ${q ? searchFooter(historySearch, 'history') : `${olderHistory.message ? `<div class="search-status" role="status">${esc(olderHistory.message)}</div>` : ''}${olderHistory.hasMore ? `<div class="search-status"><button type="button" class="zm-btn xs" ${olderHistory.pending ? 'disabled' : ''} onclick="loadOlderHistory()">${olderHistory.pending ? '加载中…' : '加载更早会话'}</button></div>` : ''}`}
     </div>
   </div>`;
   return html;
 }
 
 function renderSearchResults(){
-  const q = searchQ.trim().toLowerCase();
-  const tasks = (board.tasks || []).filter(t => matchWsFilter(t.ws) && (!q || [t.title, t.next, t.ws, t.waitPerson || '', t.due || '', t.engine].join(' ').toLowerCase().includes(q)));
-  const ideas = wsFilter === '__all__' ? (board.notes || []).filter(n => !q || (n.text || '').toLowerCase().includes(q)) : [];
-  const arch = (board.archivedSessions || []).filter(a => matchWsFilter(a.ws) && (!q || [a.title, a.ws, a.engine].join(' ').toLowerCase().includes(q)));
-
+  const q = searchQ.trim();
+  const tasks = (board.tasks || []).filter(t => matchesItemWorkspace(t) && (deepSearch.activeSnippets[t.id] ||
+    searchMatches(q, t.title, t.providerTitle, t.next, t.ws, t.wsPath, t.waitPerson, t.due, t.engine)));
+  const findIdeas = notes => notes.filter(n => matchesItemWorkspace(n) && searchMatches(q, n.text, n.context, n.wsName, n.folder, n.dueLabel));
+  const ideas = findIdeas(board.notes || []);
+  const doneIdeas = q ? findIdeas(board.doneNotes || []) : [];
+  const meetings = q ? (board.meetings || []).filter(m => searchMatches(q, m.title, m.time, m.location)) : [];
+  const arch = matchingArchiveRows(deepSearch, q, true);
+  const indexedIds = new Set(deepSearch.items.map(item => item.id));
+  const kept = (board.archivedSessions || []).filter(item => item.stillOpen && matchesItemWorkspace(item) &&
+    (matchesArchiveQuery(item, q) || indexedIds.has(item.id)));
+  const section = (label, rows, sort = '') => `<div class="zx-sec"><div class="zx-sec-head"><span class="zx-sec-l"><span>${label}</span></span>${sort}</div><div class="zx-card">${rows}</div></div>`;
+  const lightRow = (title, detail, action = '') => `<div class="list-row"><div class="list-main"><div class="list-title">${highlightSearch(title, q)}</div>${detail ? `<div class="list-sub">${highlightSearch(detail, q)}</div>` : ''}</div>${action}</div>`;
   let html = '';
-  if (tasks.length) {
-    html += `<div class="zx-sec"><div class="zx-sec-head"><span class="zx-sec-l"><span>会话</span><span class="zx-sec-cnt">${tasks.length}</span></span></div><div class="zx-card">${tasks.map(t => renderTaskItem(t)).join('')}</div></div>`;
-  }
-  if (ideas.length) {
-    html += `<div class="zx-sec"><div class="zx-sec-head"><span class="zx-sec-l"><span>灵感</span><span class="zx-sec-cnt">${ideas.length}</span></span></div><div class="zx-card">${ideas.map(n => {
-      const wt = n.wakeLabel || fmtWakeAt(n.wakeAt);
-      return `<div class="list-row"><div class="list-main"><div class="list-title">${esc(n.text)}</div>${wt?`<div class="list-sub">${I.clock}${esc(wt)}</div>`:''}</div><button type="button" class="zm-btn xs" data-nid="${esc(n.id)}" onclick="doPromoteIdeaById(this.dataset.nid)">${I.play}新开会话</button></div>`;
-    }).join('')}</div></div>`;
-  }
-  if (arch.length) {
-    html += `<div class="zx-sec"><div class="zx-sec-head"><span class="zx-sec-l"><span>近 7 天历史</span><span class="zx-sec-cnt">${arch.length}</span></span></div><div class="zx-card">${arch.map(a => {
-      if (!a.stillOpen) return renderClosedHistory(a);
-      const shortWs = (a.ws || '').includes('/') ? a.ws.split('/').pop() : (a.ws || 'dev');
-      return `<div class="list-row clickable" onclick="doViewArchived('${esc(a.id)}')"><div class="list-main"><div class="list-title">${esc(a.title)}</div><div class="list-sub"><span>${esc(shortWs)}</span><span>·</span><span>${esc(relTime(a.archivedAt))}</span></div></div>${a.canPullBack?`<button type="button" class="zm-btn xs" onclick="event.stopPropagation();doOpenArchived('${esc(a.id)}')">${I.undo}移回待处理</button>`:''}</div>`;
-    }).join('')}</div></div>`;
-  }
-  return html || `<div class="zx-card"><div class="empty-state"><div>没有匹配的会话、灵感或历史</div><button type="button" class="zm-btn xs" style="margin-top:8px" onclick="clearSearchFilter()">${I.x}清空筛选</button></div></div>`;
+  if (tasks.length) html += section('会话', tasks.map(t => renderTaskItem({ ...t, searchQuery: q,
+    snippet: deepSearch.activeSnippets[t.id]?.snippet })).join(''));
+  if (ideas.length) html += section('灵感', ideas.map(n => lightRow(n.text, n.wakeLabel || n.context,
+    `<button type="button" class="zm-btn xs" data-nid="${esc(n.id)}" onclick="doPromoteIdeaById(this.dataset.nid)">${I.play}新开会话</button>`)).join(''));
+  if (doneIdeas.length) html += section('已完成灵感', doneIdeas.map(n => lightRow(n.text, n.context || historyTime(n.doneAt))).join(''));
+  if (meetings.length) html += section('日程', meetings.map(m => lightRow(m.title, [m.time, m.location].filter(Boolean).join(' · '))).join(''));
+  html += renderStillOpenHistory(kept, q);
+  if (q || arch.length) html += section('全部历史',
+    (arch.length ? arch.map(a => renderClosedHistory(a, q)).join('') : (!deepSearch.pending ? '<div class="empty-state">没有匹配的已关会话</div>' : '')) +
+    searchFooter(deepSearch, 'top'), q ? searchSortButtons(deepSearch, 'top') : '');
+  return html || '<div class="zx-card"><div class="empty-state">没有匹配的会话、灵感或历史</div></div>';
 }
-
 function parseIdeaTimeClient(raw){
   const s = String(raw || '').trim();
   if (!s) return { ok: true, ts: 0, label: '', shortLabel: '', reason: '' };
@@ -2273,15 +2454,22 @@ function renderCtxChipBtn(t, place){
   return `<button type="button" class="ctx-chip ctx-chip-btn ${cls}" data-pop-trigger="${esc(key)}" aria-expanded="${isOpen}" title="查看上下文用量与压缩选项" onclick="event.stopPropagation();toggleCtxPopover('${esc(t.id)}','${esc(key)}')">${I.layers}${label}</button>`;
 }
 
-function renderClosedHistory(a){
-  return renderTaskItem({ ...a, tabClosed: true, historyRow: true, ws: a.ws || 'dev',
-    next: [a.engine, relTime(a.archivedAt)].filter(Boolean).join(' · ') });
+function renderClosedHistory(a, query = ''){
+  return renderTaskItem({ ...a, tabClosed: true, historyRow: true, ws: a.ws || '',
+    searchQuery: query, next: [a.engine, historyTime(a.archivedAt)].filter(Boolean).join(' · ') });
 }
 
 function renderDrawer(t){
   if (t.historyRow) {
-    return `<div class="task-drawer"><div class="task-actions">${renderOpenButton(t)
-      || '<span class="drawer-info">这条历史没有可用的打开入口</span>'}</div></div>`;
+    const open = renderOpenButton(t);
+    const copy = t.resumeCommand ? '<button type="button" class="zm-btn sm" onclick="copyArchivedResume(this.closest(\'[data-id]\').dataset.id)">复制恢复命令</button>' : '';
+    return `<div class="task-drawer">
+      ${t.providerTitle && t.providerTitle !== t.title ? `<div class="drawer-info">原标题 ${highlightSearch(t.providerTitle, t.searchQuery)}</div>` : ''}
+      ${t.wsPath ? `<div class="drawer-info">${esc(t.wsPath)}</div>` : ''}
+      ${t.archivedAt ? `<div class="drawer-info">${esc(historyTime(t.archivedAt, true))}</div>` : ''}
+      ${t.snippet ? `<div class="search-snippet">${highlightSearch(t.snippet, t.searchQuery, true)}</div>` : ''}
+      <div class="task-actions">${open + copy || '<span class="drawer-info">这条历史没有可用的打开入口</span>'}</div>
+    </div>`;
   }
   const liveHeat = t.cacheExpiresAt
     ? Math.max(0, Math.floor((t.cacheExpiresAt - Date.now() / 1000) / 60))
@@ -2358,7 +2546,7 @@ function renderBlankItem(t){
 function renderOpenButton(t){
   if (!t.tabClosed || (t.historyRow ? !t.canResume : !t.sessionId || String(t.sessionId).startsWith('term-'))) return '';
   const loading = openingIds.has(t.id);
-  const action = t.historyRow ? `doOpenArchived('${esc(t.id)}',true)` : `doExplicitReopenById('${esc(t.id)}')`;
+  const action = t.historyRow ? "doOpenArchived(this.closest('[data-id]').dataset.id,true)" : `doExplicitReopenById('${esc(t.id)}')`;
   const label = loading ? '打开中' : '重新打开';
   const icon = loading
     ? '<svg class="ico xs open-spinner" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9"/></svg>'
@@ -2417,18 +2605,19 @@ function renderTaskItem(t){
   const metaRight = [shortWs ? `<span class="ws-muted">${esc(shortWs)}</span>` : '', etaLabel ? esc(etaLabel) : ''].filter(Boolean).join(' · ');
 
   return `<div class="task-item ${t.tabClosed ? 'is-closed' : ''} ${isReading ? 'reading-row' : (isAct ? 'active-chat' : '')} ${isExp ? 'expanded' : ''} ${isBusy ? 'is-busy' : ''} ${isLanded ? 'just-moved' : ''}" data-id="${esc(t.id)}">
-    <div class="task-row" onclick="${t.historyRow ? 'doViewArchived' : 'doFocus'}('${esc(t.id)}')" ${t.historyRow ? '' : `oncontextmenu="openContextMenu(event,'${esc(t.id)}')"`}>
+    <div class="task-row" onclick="${t.historyRow ? 'doViewArchived' : 'doFocus'}(this.closest('[data-id]').dataset.id)" ${t.historyRow ? '' : `oncontextmenu="openContextMenu(event,this.closest('[data-id]').dataset.id)"`}>
       <div class="task-line1">
         <div class="task-title-wrap">
-          ${closedState}${icons ? `<span class="task-icons">${icons}</span>` : ''}<span class="task-title" title="${esc(t.title)}">${esc(t.title)}</span>
+          ${closedState}${icons ? `<span class="task-icons">${icons}</span>` : ''}<span class="task-title" title="${esc(t.title)}">${highlightSearch(t.title, t.searchQuery)}</span>
         </div>
         <div class="task-right-badges">
           ${urgentEl}
           ${!t.tabClosed && !(t.seg === 'closing' && isReading) ? renderCtxChipBtn(t, 'row') : ''}
-          <button type="button" ${opening ? 'disabled' : ''} class="task-exp-btn ${isExp ? 'open' : ''}" onclick="event.stopPropagation();toggleDrawer('${esc(t.id)}')" aria-label="展开操作" aria-expanded="${isExp}">${I.chev}</button>
+          <button type="button" ${opening ? 'disabled' : ''} class="task-exp-btn ${isExp ? 'open' : ''}" onclick="event.stopPropagation();toggleDrawer(this.closest('[data-id]').dataset.id)" aria-label="展开操作" aria-expanded="${isExp}">${I.chev}</button>
         </div>
       </div>
-      <div class="task-line2"><span class="task-next">${esc(cleanNext)}</span><span class="task-eta">${metaRight}</span></div>
+      <div class="task-line2"><span class="task-next">${highlightSearch(cleanNext, t.searchQuery)}</span><span class="task-eta">${metaRight}</span></div>
+      ${t.snippet ? `<div class="search-snippet preview">${highlightSearch(t.snippet, t.searchQuery, true)}</div>` : ''}
     </div>
     ${isExp ? renderDrawer(t) : ''}
   </div>`;
@@ -2710,11 +2899,21 @@ window.switchTab = tab => {
   closePopMenu();
   render();
 };
-window.onWsChange = v => { wsFilter = v; render(); };
-window.onArchiveSearch = v => { archiveQ = v; render(); };
+window.onWsChange = v => {
+  wsFilter = v;
+  scheduleHistorySearch(deepSearch, searchQ);
+  render();
+};
+window.onArchiveSearch = v => {
+  if (archiveQ === v) return;
+  archiveQ = v;
+  scheduleHistorySearch(historySearch, v);
+  render();
+};
 window.clearSearchFilter = () => {
   searchQ = '';
   wsFilter = '__all__';
+  scheduleHistorySearch(deepSearch, '');
   searchInput.value = '';
   render();
   searchInput.focus({preventScroll:true});
@@ -2726,7 +2925,7 @@ window.toggleFold = k => {
   render();
 };
 window.toggleDrawer = id => {
-  if (openingIds.has(id)) return;
+  if (openingIds.has(id) || (!findArchivedItem(id) && !(board.tasks || []).some(task => task.id === id))) return;
   const sel = `[data-id="${CSS.escape(id)}"]`;
   const closing = expandedId === id;
   const fromKeyboard = document.activeElement?.matches(':focus-visible');
@@ -3235,7 +3434,7 @@ window.doSettle = async id => {
   }
 };
 window.doViewArchived = async id => {
-  const a = (board.archivedSessions || []).find(x => x.id === id);
+  const a = findArchivedItem(id);
   if (!a) return;
   if (openingIds.has(id)) return;
   const seq = ++focusClickSeq;
@@ -3246,8 +3445,18 @@ window.doViewArchived = async id => {
   else if (res?.mode === 'viewed') toast(`已切到「${a.title}」`);
   else toast(openFailure(res));
 };
+window.copyArchivedResume = async id => {
+  const command = findArchivedItem(id)?.resumeCommand;
+  if (!command) return;
+  try {
+    await navigator.clipboard.writeText(command);
+    toast('已复制恢复命令');
+  } catch {
+    toast('复制失败，请重试');
+  }
+};
 window.doOpenArchived = async (id, forceReopen = false) => {
-  const a = (board.archivedSessions || []).find(x => x.id === id);
+  const a = findArchivedItem(id);
   if (!a) return;
   const snapshot = { ...a };
   const allowAutoReopen = forceReopen === true;
@@ -3476,13 +3685,23 @@ searchInput.addEventListener('blur', () => {
     }
   }, 120);
 });
-searchInput.addEventListener('input', e => {
-  if (e.isComposing) return;
+function updateTopSearch(){
+  if (searchQ === searchInput.value) return;
   searchQ = searchInput.value;
+  scheduleHistorySearch(deepSearch, searchQ);
   render();
+}
+searchInput.addEventListener('input', e => {
+  if (!e.isComposing) updateTopSearch();
 });
-searchInput.addEventListener('compositionend', () => {
-  searchQ = searchInput.value;
+searchInput.addEventListener('compositionend', updateTopSearch);
+document.addEventListener('compositionstart', e => {
+  if (e.target.id === 'archive-search') archiveComposing = true;
+});
+document.addEventListener('compositionend', e => {
+  if (e.target.id !== 'archive-search') return;
+  archiveComposing = false;
+  onArchiveSearch(e.target.value);
   render();
 });
 

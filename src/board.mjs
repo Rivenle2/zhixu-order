@@ -1,3 +1,4 @@
+import { isOrcaBotSession as isBotSession, isSearchNoiseSession, resolveWorkspaceForCwd, searchIgnorePatterns } from './search.mjs';
 import { normalizeWorkspacePath, sameWorkspace } from './workspace_id.mjs';
 /**
  * 知序 Orca 插件常驻状态引擎（纯标准库，热路径零子进程）。
@@ -58,6 +59,7 @@ export const WAIT_LISTEN_MAX_DAYS = 30;
 export const UNSENT_REMIND_HOURS = 24;
 export const UNSENT_DEFER_DAYS = 7;
 export const ARCHIVE_WINDOW_SEC = 7 * 86400;
+export const HISTORY_BROWSE_LIMIT = 100;
 export const ARCHIVE_LIMIT = 40;
 
 /**
@@ -178,7 +180,13 @@ function workspaceProfileWithSettings(localProfile, pluginSettings) {
 }
 
 export function loadWorkspaceProfile(paths, pluginSettings = null) {
-  return workspaceProfileWithSettings(readJson(paths?.workspaceProfileFile, {}), pluginSettings);
+  const file = paths?.workspaceProfileFile;
+  const legacy = readJson(file, {});
+  const searchProfile = file ? readJson(path.join(path.dirname(file), 'workspace-profile.json'), {}) : {};
+  return workspaceProfileWithSettings({
+    ...legacy, ...Object.fromEntries(['searchIgnorePatterns', 'ignoreTitlePatterns']
+      .filter(key => Array.isArray(searchProfile?.[key])).map(key => [key, searchProfile[key]])),
+  }, pluginSettings);
 }
 
 const selfWriteFingerprints = new Map();
@@ -1597,14 +1605,8 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     }
   }
   const historyBySid = new Map();
-  const isOrcaBotSession = (session) => {
-    if (!session) return false;
-    const rawWsId = String(session.worktreeId || session.workspaceId || '');
-    return Boolean(session.isBot) || [
-      session.wsPath, session.launchDirectory, session.cwd,
-      extractPathFromWsId(rawWsId, wsById), wsById.get(rawWsId)?.path,
-    ].some((value) => String(value || '').includes('/.orca/bots/'));
-  };
+  const isOrcaBotSession = session => isBotSession(session,
+    extractPathFromWsId(session?.worktreeId || session?.workspaceId || '', wsById));
   for (const h of historySessions) {
     if (h && typeof h === 'object' && h.sessionId) historyBySid.set(String(h.sessionId), h);
   }
@@ -3087,7 +3089,8 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
   const orphans = [];
 
-  // 汇总「已完结的会话（近 7 天）」：知序点完结 + Orca 原生库直接关闭的近期会话
+  // 历史浏览取已完结和原生库关闭记录，唤醒窗口独立计算。
+  const ignoreSearchTitles = searchIgnorePatterns(profile);
   const activeTaskKeys = new Set(tasks.map((t) => t.id));
   const closedBySid = new Map();
   for (const c of recentClosedChats) {
@@ -3102,7 +3105,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     // 若该会话在点完结后又因新发言自动复活回活跃列表，不再重复出现在已完结里
     if (activeTaskKeys.has(key)) continue;
     const at = Number(rec.at) || 0;
-    if (!at || (nowSec - at) > ARCHIVE_WINDOW_SEC) continue;
+    if (!at) continue;
     const sid = key.slice(5);
     if (excludeWorkerBySid(sid)) continue;
     const liveInfo = liveByKey.get(key);
@@ -3145,9 +3148,9 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     });
   }
 
-  // 优先合并来自 agent-session-domain.db 的近 7 天真实已关闭会话（零子进程、不漏无「下一步」的会话）
+  // 原生库直接读取真实关闭记录，也覆盖无「下一步」的会话。
   for (const closed of recentClosedChats) {
-    if (!closed || typeof closed !== 'object' || isOrcaBotSession(closed)) continue;
+    if (!closed || typeof closed !== 'object' || isOrcaBotSession(closed) || isSearchNoiseSession(closed, ignoreSearchTitles)) continue;
     const sid = String(closed.sessionId || '');
     if (!sid) continue;
     const key = `orca_${sid}`;
@@ -3155,7 +3158,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const title = String(closed.title || '').trim();
     if (isUnsentClosedChat(closed) || !title || ignoredTitles.has(title) || title === 'Home' || isNoiseTitle(title)) continue;
     const updatedTs = normalizeTs(closed.updatedAt, 0);
-    if (!updatedTs || (nowSec - updatedTs) > ARCHIVE_WINDOW_SEC) continue;
+    if (!updatedTs) continue;
     const rawWsId = String(closed.workspaceId || '');
     if (rawWsId.startsWith('folder:') && title === 'Home') continue;
     const wsPathFromId = extractPathFromWsId(rawWsId, wsById);
@@ -3193,11 +3196,11 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     if (liveKeys.has(key) || activeTaskKeys.has(key) || archivedByKey.has(key) || excludeWorkerBySid(sid)) continue;
     const title = String(hit.title || '').trim();
     const cwdStr = String(hit.cwd || '');
-    if (!title || ignoredTitles.has(title) || title === 'Home' || isOrcaBotSession(hit) || isOrcaBotSession(hit.structuredSession) || isNoiseTitle(title)) continue;
+    if (!title || ignoredTitles.has(title) || title === 'Home' || isOrcaBotSession(hit) || isOrcaBotSession(hit.structuredSession) || isNoiseTitle(title) || isSearchNoiseSession(hit, ignoreSearchTitles)) continue;
     const updatedTs = normalizeTs(hit.updatedAt, 0);
-    if (!updatedTs || (nowSec - updatedTs) > ARCHIVE_WINDOW_SEC) continue;
+    if (!updatedTs) continue;
     const [engLabel, , engNorm] = engineLabels(hit.agent);
-    const wsId = String(hit?.structuredSession?.workspaceId || '');
+    const wsId = String(hit?.structuredSession?.workspaceId || resolveWorkspaceForCwd(cwdStr, wsByPath, workspaces)?.id || '');
     const ws = shortWsName(cwdStr, paths.devDir, 'dev');
     archivedByKey.set(key, {
       id: key,
@@ -3228,7 +3231,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
   const archivedSessions = Array.from(archivedByKey.values())
     .sort((a, b) => b.archivedAt - a.archivedAt)
-    .slice(0, ARCHIVE_LIMIT);
+    .slice(0, HISTORY_BROWSE_LIMIT);
 
   // 统一排序：复用 order_policy.mjs（与 Python lib/order_policy.py 和 evals/order/ 共享合同）
   const workTime = typeof payload.workTime === 'boolean' ? payload.workTime : isWorkTime(nowSec);

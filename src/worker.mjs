@@ -7,9 +7,12 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { mergeAndRankSearchResults, searchIdentityKeys, searchIgnorePatterns, tokenizeQuery } from './search.mjs';
 import {
   ARCHIVE_WINDOW_SEC,
+  HISTORY_BROWSE_LIMIT,
   atomicWriteJson,
   buildSnapshot,
   collectClosedTrackedOrcaSessionIds,
@@ -17,6 +20,7 @@ import {
   createPaths,
   findHtmlSessionByUuid,
   inferIdeaFolder,
+  isBlankUntitledSession,
   isSelfWriteEcho,
   isUnsentWait,
   loadOpenWaits,
@@ -331,10 +335,9 @@ export async function readWorktreePsViaCli() {
 }
 
 async function readRecentClosedHits() {
-  const sinceIso = new Date(Date.now() - ARCHIVE_WINDOW_SEC * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
   const res = await execFileAsync(
     ORCA_BIN,
-    ['search', '下一步', '--since', sinceIso, '--sort', 'newest', '--limit', '45', '--json'],
+    ['search', '下一步', '--sort', 'newest', '--limit', String(HISTORY_BROWSE_LIMIT), '--json'],
     { timeout: 6000 },
   );
   if (!res.ok) return [];
@@ -344,6 +347,91 @@ async function readRecentClosedHits() {
   } catch {
     return [];
   }
+}
+
+export async function readIndexedHistory(query, sort, cursor = '', exec = execFileAsync) {
+  const args = ['search', '--query', query, '--sort', sort, '--limit', cursor ? '40' : '60', '--json'];
+  if (cursor) args.push('--cursor', cursor);
+  try {
+    const res = await exec(ORCA_BIN, args, { timeout: 3500 });
+    if (!res.ok) return { degraded: true, hits: [], cursor: '' };
+    const parsed = JSON.parse(res.stdout);
+    const result = parsed.result;
+    if (parsed.ok !== false && Array.isArray(result?.hits)) {
+      return { degraded: false, hits: result.hits, cursor: result.page?.hasMore ? result.page.cursor || '' : '' };
+    }
+  } catch {}
+  return { degraded: true, hits: [], cursor: '' };
+}
+
+export async function searchHistoryPage(input, context, previous = null) {
+  const started = Date.now();
+  const query = String(input.query || '').trim();
+  const tokens = tokenizeQuery(query);
+  const sort = input.sort === 'newest' ? 'newest' : 'relevance';
+  const limit = Math.min(60, Math.max(1, Math.trunc(Number(input.limit) || 30)));
+  const { store, readIndex = readIndexedHistory, ...options } = context;
+  const cliCursor = previous?.cliCursor || '';
+  const [records, indexed, vault] = await Promise.all([
+    previous ? null : store.searchAllChats({ query, tokens, limit: Infinity }).catch(() => null),
+    !previous || cliCursor ? readIndex(query, sort, cliCursor).catch(() => ({ degraded: true, hits: [], cursor: '' })) : null,
+    previous ? null : store.searchVaultIndex?.({ tokens, bodyFallback: false }).catch(() => null),
+  ]);
+  const allRenamedById = records?.allRenamedById ?? previous?.allRenamedById;
+  const hits = [...(indexed?.hits || []), ...(vault?.hits || [])];
+  const rank = () => mergeAndRankSearchResults({ ...options, query, tokens, sort, allRenamedById,
+    records: records?.sessions, hits });
+  let ranked = rank();
+  let vaultAvailable = Boolean(vault?.ok || previous?.vaultAvailable);
+  if (!previous && vault?.ok && ranked.items.length + Object.keys(ranked.activeSnippets).length < 8
+    && (tokens.length >= 2 || /\p{Script=Han}/u.test(query))) {
+    const body = await store.searchVaultIndex({ tokens, bodyFallback: true }).catch(() => null);
+    vaultAvailable ||= Boolean(body?.ok);
+    if (body?.hits?.length) {
+      hits.push(...body.hits);
+      ranked = rank();
+    }
+  }
+  const delivered = new Map(previous?.delivered);
+  const updates = [];
+  const pool = new Map();
+  const candidates = new Set();
+  for (const item of [...(previous?.pending || []), ...ranked.items]) {
+    const keys = searchIdentityKeys(item);
+    const existingId = keys.map(key => delivered.get(key)).find(Boolean);
+    if (existingId) {
+      if (item.snippet || item.resumeCommand) updates.push({ ...item, id: existingId });
+      for (const key of keys) delivered.set(key, existingId);
+      continue;
+    }
+    const overlaps = [...new Set(keys.map(key => pool.get(key)).filter(Boolean))];
+    const merged = { ...item, nativeIds: [...item.nativeIds] };
+    for (const old of overlaps) {
+      candidates.delete(old);
+      merged.snippet ||= old.snippet;
+      merged.role ||= old.role;
+      merged.timestamp ||= old.timestamp;
+      merged.resumeCommand ||= old.resumeCommand;
+      merged.relevance = Math.max(merged.relevance, old.relevance);
+      merged.archivedAt = Math.max(merged.archivedAt, old.archivedAt);
+      merged.nativeIds.push(old.sessionId, ...old.nativeIds);
+      for (const key of searchIdentityKeys(old)) if (!keys.includes(key)) keys.push(key);
+    }
+    merged.nativeIds = [...new Set(merged.nativeIds)];
+    candidates.add(merged);
+    for (const key of keys) pool.set(key, merged);
+  }
+  const pending = [...candidates].sort((a, b) => (sort === 'newest' ? 0 : b.relevance - a.relevance)
+    || b.archivedAt - a.archivedAt || a.id.localeCompare(b.id));
+  const items = pending.splice(0, limit);
+  for (const item of items) for (const key of searchIdentityKeys(item)) delivered.set(key, item.id);
+  const cliDegraded = Boolean(indexed?.degraded || previous?.cliDegraded);
+  const next = { cliCursor: indexed?.cursor || '', cliDegraded, vaultAvailable, pending, delivered, allRenamedById };
+  return {
+    ok: true, items, updates, activeSnippets: ranked.activeSnippets, hasMore: Boolean(pending.length || next.cliCursor),
+    cliDegraded, durationMs: Date.now() - started, next,
+    message: cliDegraded && !vaultAvailable ? '全文索引暂不可用，仍可搜索会话标题与摘要。' : '',
+  };
 }
 
 async function resolveWaitsForSession(paths, key, nativeId = '') {
@@ -1712,7 +1800,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     manualHydrationRequested = false;
     const [chatRes, closedRes, bgRes, profileRes, orchWorkersRes, wsRes, histRes, ctxRes, hostAgentsRes, hydratedWorktrees] = await Promise.all([
       store.readStructuredChats(),
-      store.readRecentClosedChats(ARCHIVE_WINDOW_SEC, 40),
+      store.readRecentClosedChats(0, HISTORY_BROWSE_LIMIT),
       store.readBackgroundChats(ARCHIVE_WINDOW_SEC, 30),
       store.readProfileFocus(),
       store.readActiveOrchestrationWorkers(),
@@ -2270,7 +2358,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       // 平面 4：个人意图、客户端生命周期信号、外部等待账、持久投递回执与待确认会议
       {
         dir: paths.attDir,
-        files: new Set(['user.json', 'meetings.json', 'judgement.json', 'orca_seen.json', 'orca_compact.json', 'orca_orphans.json', 'orca_woken.json', 'workspace_profile.json']),
+        files: new Set(['user.json', 'meetings.json', 'judgement.json', 'orca_seen.json', 'orca_compact.json', 'orca_orphans.json', 'orca_woken.json', 'workspace_profile.json', 'workspace-profile.json']),
         delayMs: 160,
       },
       {
@@ -3535,6 +3623,72 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     return result;
   });
 
+  const historySearchPages = new Map();
+  async function historySearchOptions() {
+    const workers = await store.readActiveOrchestrationWorkers();
+    const excluded = orchestrationWorkerFilter(workers, readJson(paths.userFile, {}));
+    const profile = loadWorkspaceProfile(paths);
+    const activeTaskKeys = new Set();
+    const activeNativeIds = new Map();
+    for (const task of lastSnapshot?.tasks || []) {
+      activeTaskKeys.add(task.id);
+      for (const native of [task.sessionId, task.nativeId, ...(task.nativeIds || [])]) {
+        if (native) activeNativeIds.set(native, task.id);
+      }
+    }
+    return {
+      store, activeTaskKeys, activeNativeIds, workspaces: [...workspaceRegistry.byId.values()], registry: workspaceRegistry,
+      extraIgnorePatterns: searchIgnorePatterns(profile),
+      excludeWorkerBySid: (sid, item) => !activeTaskKeys.has('orca_' + sid) &&
+        excluded({ ...item, sessionId: sid, nativeId: item.nativeId || item.sessionId }),
+    };
+  }
+
+  handlePanel('zhixu.search_history', async (input = {}) => {
+    const query = String(input.query || '').trim();
+    if (!query) return { ok: true, items: [], activeSnippets: {}, hasMore: false, nextCursor: '', cliDegraded: false, durationMs: 0 };
+    const wsFilter = String(input.wsFilter || '__all__');
+    const wsPath = String(input.wsPath || '');
+    const key = JSON.stringify([query, input.sort || 'relevance', wsFilter, wsPath]);
+    const prior = historySearchPages.get(input.cursor);
+    if (input.cursor && prior?.key !== key) {
+      return { ok: false, message: '搜索已过期，请重新搜索。' };
+    }
+    const options = await historySearchOptions();
+    const { next, ...result } = await searchHistoryPage(input, { ...options, wsFilter, wsPath }, prior?.page);
+    const nextCursor = result.hasMore ? randomUUID() : '';
+    if (nextCursor) {
+      if (historySearchPages.size >= 24) historySearchPages.delete(historySearchPages.keys().next().value);
+      historySearchPages.set(nextCursor, { key, page: next });
+    }
+    return { ...result, nextCursor };
+  });
+
+  handlePanel('zhixu.load_more_history', async (input = {}) => {
+    const limit = Math.min(100, Math.max(1, Math.trunc(Number(input.limit) || 50)));
+    const offset = Math.max(0, Math.trunc(Number(input.offset) || 0));
+    const beforeMs = Number(input.beforeMs) > 0 ? Number(input.beforeMs) : Infinity;
+    const options = await historySearchOptions();
+    const firstPage = new Set((lastSnapshot?.archivedSessions || []).map(item => item.id));
+    const read = await store.readRecentClosedChats(0, HISTORY_BROWSE_LIMIT + limit + 1, offset, beforeMs);
+    if (!read.ok) return { ok: false, message: '暂时无法加载已关会话。' };
+    const records = read.sessions.filter(record => !isBlankUntitledSession({
+      ...record, lastSubmitAtSec: record.lastDirectUserSubmitAtSec || record.lastTurnAtSec,
+    }));
+    const { items } = mergeAndRankSearchResults({ ...options, records, sort: 'newest' });
+    const visible = new Map(items.filter(item => !firstPage.has(item.id)).map(item => [item.id, item]));
+    const page = [];
+    let consumed = 0;
+    for (const record of read.sessions) {
+      const item = visible.get('orca_' + record.sessionId);
+      if (item && page.length >= limit) break;
+      consumed++;
+      if (item) page.push(item);
+    }
+    return { ok: true, items: page, nextOffset: offset + consumed,
+      hasMore: consumed < read.sessions.length || read.sessions.length === HISTORY_BROWSE_LIMIT + limit + 1 };
+  });
+
   handlePanel('zhixu.resume_archived', async (input = {}) => {
     const reqSeq = ++focusRequestSeq;
     const {
@@ -3638,7 +3792,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       && orca.host.has('agent.resume')
     ) {
       try {
-        const resumed = await orca.host.call('agent.resume', { workspaceId, agent, sessionId });
+        const target = toHostWorkspaceId(workspaceId, wsPath, workspaceRegistry);
+        const resumed = await orca.host.call('agent.resume', { workspaceId: target, agent, sessionId });
+        if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
         if (resumed?.ok === false || (!resumed?.terminalId && !resumed?.ok)) return { ok: false, reason: 'resume_failed' };
         if (id) mutateUserAction(paths, 'pull_back', restore);
         if (resumed?.terminalId && orca.host.has('terminal.focus')) {

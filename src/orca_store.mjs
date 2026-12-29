@@ -1,3 +1,4 @@
+import { extractSearchSnippet, scoreTextMatch, tokenizeQuery } from './search.mjs';
 import { sameWorkspace } from './workspace_id.mjs';
 /**
  * Orca 本地状态库只读适配层（严格只读、增量序号追赶、结构自检与优雅降级）。
@@ -28,6 +29,25 @@ const CHAT_REQUIRED_TABLES = {
   journal_submission_attempts: ['session_id', 'submitted_at', 'accepted_sequence', 'current'],
 };
 
+const VAULT_SEARCH_TABLES = {
+  sessions: ['id', 'agent', 'session_id', 'title', 'cwd', 'updated_at', 'resume_command'],
+  messages: ['id', 'session_row_id', 'role', 'ts'],
+  messages_fts_content: ['id', 'c0', 'c1'],
+};
+
+const vaultLike = (column, pattern) => String.raw`${column} LIKE ${pattern} ESCAPE '\'`;
+const vaultMetadataMatch = pattern => '(' + ['s.title', 's.cwd']
+  .map(column => vaultLike(`COALESCE(${column}, '')`, pattern)).join(' OR ') + ')';
+const vaultMessageMatch = pattern => '(' + ['f.c0', 'f.c1']
+  .map(column => vaultLike(column, pattern)).join(' OR ') + ')';
+const vaultVisibleSession = `LOWER(s.agent) <> 'hermes'
+  AND COALESCE(s.cwd, '') NOT LIKE '/tmp/%'
+  AND COALESCE(s.cwd, '') NOT LIKE '/private/tmp/%'
+  AND COALESCE(s.cwd, '') NOT LIKE '/var/folders/%'
+  AND COALESCE(s.cwd, '') NOT LIKE '/private/var/folders/%'
+  AND COALESCE(s.cwd, '') NOT LIKE '%/.orca/bots/%'`;
+const vaultMessages = `messages m CROSS JOIN messages_fts_content f ON f.id = m.id`;
+
 const PROFILE_REQUIRED_TABLES = {
   profile_state_document_parts_meta: ['domain', 'revision', 'updated_at'],
   profile_state_document_parts: ['domain', 'part_key', 'payload'],
@@ -49,6 +69,7 @@ export function createOrcaDbPaths(homeDir = os.homedir()) {
     profileDir,
     hooksDir,
     chatDb: path.join(supportDir, 'agent-session-domain.db'),
+    vaultSearchDb: path.join(supportDir, 'ai-vault', 'session-search.sqlite'),
     profileDb: path.join(profileDir, 'profile-state.db'),
     orchestrationDb: path.join(supportDir, 'orchestration.db'),
     hooksDb: path.join(hooksDir, 'last-status.db'),
@@ -173,6 +194,33 @@ function sessionNativeIds(adoptedId, record) {
 }
 
 // 展示名可被用户修改，原生历史索引仍可能只认提供方标题。
+function searchSessionRecord(row) {
+  const sid = String(row.session_id || '');
+  const rec = safeJsonParse(row.record_json, {}) || {};
+  const { title, providerTitle } = sessionTitles(rec);
+  const tsMs = Math.max(Number(rec.updatedAt || 0) || 0, Number(rec.lastTurn?.at || 0) || 0);
+  const wsId = String(rec.location?.workspaceId || '');
+  const wsPath = sessionWsPath(wsId, rec);
+  const provider = String(rec.provider || 'antigravity').toLowerCase();
+  const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
+  const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
+  return {
+    sessionId: sid,
+    nativeId: String(row.adopted_native_id || chainNativeId || ''),
+    nativeIds: sessionNativeIds(row.adopted_native_id, rec),
+    agent: provider,
+    title,
+    providerTitle,
+    workspaceId: wsId,
+    wsPath,
+    isBot: isBotRecord(rec, wsPath),
+    lastDirectUserSubmitAtSec: normalizeSec(row.last_direct_user_submit_at),
+    lastTurnAtSec: normalizeSec(rec.lastTurn?.at),
+    lastAssistantMessage: String(rec.lastTurn?.reply || ''),
+    updatedAt: tsMs,
+  };
+}
+
 function sessionTitles(rec) {
   const raw = rec.providerConversationTitle;
   const providerTitle = String(typeof raw === 'string' ? raw : raw?.title || '').trim();
@@ -452,7 +500,7 @@ export class OrcaNativeStore {
   constructor(dbPaths = createOrcaDbPaths(), options = {}) {
     this.paths = dbPaths;
     this.driver = new ReadOnlySqliteDriver(options);
-    this.schemaVerified = { chat: null, profile: null, orchestration: null };
+    this.schemaVerified = { chat: null, profile: null, orchestration: null, vaultSearch: null };
     this.htmlPathCache = new Map();
     this.sessionCache = new Map(); // sessionId -> { watermark, detail }
     this.profileCache = { wsRev: -1, uiRev: -1, settingsRev: -1, value: null };
@@ -514,6 +562,14 @@ export class OrcaNativeStore {
     const res = await this.verifySchema(this.paths.profileDb, PROFILE_REQUIRED_TABLES);
     this.schemaVerified.profile = res;
     return res;
+  }
+
+  async ensureVaultSearchSchema() {
+    if (!this.paths.vaultSearchDb) return { ok: false };
+    if (this.schemaVerified.vaultSearch?.ok) return this.schemaVerified.vaultSearch;
+    const { ok } = await this.verifySchema(this.paths.vaultSearchDb, VAULT_SEARCH_TABLES);
+    this.schemaVerified.vaultSearch = { ok };
+    return this.schemaVerified.vaultSearch;
   }
 
   async ensureOrchestrationSchema() {
@@ -1413,13 +1469,13 @@ export class OrcaNativeStore {
   }
 
   /**
-   * 直接从 agent-session-domain.db 读取近 7 天已关闭的非后台会话（1ms 级，彻底摆脱 orca search 子进程）。
+   * 读取已关闭的非后台会话。非正数窗口用于不限时间的历史浏览。
    */
-  async readRecentClosedChats(archiveWindowSec = 7 * 86400, limit = 40) {
+  async readRecentClosedChats(archiveWindowSec = 7 * 86400, limit = 40, offset = 0, beforeMs = Infinity) {
     const schema = await this.ensureChatSchema();
     if (!schema.ok) return { ok: false, sessions: [] };
     try {
-      const cutoffMs = Date.now() - archiveWindowSec * 1000;
+      const cutoffMs = archiveWindowSec > 0 ? Date.now() - archiveWindowSec * 1000 : 0;
       const rows = await this.driver.all(
         this.paths.chatDb,
         `SELECT
@@ -1435,44 +1491,128 @@ export class OrcaNativeStore {
          ORDER BY MAX(
            COALESCE(json_extract(r.record_json, '$.updatedAt'), 0),
            COALESCE(json_extract(r.record_json, '$.lastTurn.at'), 0)
-         ) DESC
-         LIMIT ?`,
-        [Math.max(limit * 2, 60)],
+         ) DESC, r.session_id ASC
+         ${cutoffMs ? 'LIMIT ?' : ''}`,
+        cutoffMs ? [Math.max((limit + offset) * 2, 60)] : [],
       );
       const out = [];
+      let skipped = 0;
       for (const row of rows) {
-        const sid = String(row.session_id || '');
-        if (!sid) continue;
-        const rec = safeJsonParse(row.record_json, {}) || {};
-        const { title, providerTitle } = sessionTitles(rec);
-        if (!title) continue;
-        const tsMs = Math.max(Number(rec.updatedAt || 0) || 0, Number(rec.lastTurn?.at || 0) || 0);
-        if (!tsMs || tsMs < cutoffMs) continue;
-        const wsId = String(rec.location?.workspaceId || '');
-        const wsPath = sessionWsPath(wsId, rec);
-        const provider = String(rec.provider || 'antigravity').toLowerCase();
-        const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
-        const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
-        out.push({
-          sessionId: sid,
-          nativeId: String(row.adopted_native_id || chainNativeId || ''),
-          nativeIds: sessionNativeIds(row.adopted_native_id, rec),
-          agent: provider,
-          title,
-          providerTitle,
-          workspaceId: wsId,
-          wsPath,
-          isBot: isBotRecord(rec, wsPath),
-          lastDirectUserSubmitAtSec: normalizeSec(row.last_direct_user_submit_at),
-          lastTurnAtSec: normalizeSec(rec.lastTurn?.at),
-          lastAssistantMessage: String(rec.lastTurn?.reply || ''),
-          updatedAt: tsMs,
-        });
+        const record = searchSessionRecord(row);
+        if (!record.sessionId || !record.title || !record.updatedAt || record.updatedAt < cutoffMs
+          || record.updatedAt >= beforeMs) continue;
+        if (skipped < offset) { skipped++; continue; }
+        out.push(record);
         if (out.length >= limit) break;
       }
       return { ok: true, sessions: out };
     } catch {
       return { ok: false, sessions: [] };
+    }
+  }
+
+  async searchAllChats({ query = '', tokens = tokenizeQuery(query), limit = 60 } = {}) {
+    const schema = await this.ensureChatSchema();
+    const allRenamedById = new Map();
+    if (!schema.ok) return { ok: false, sessions: [], allRenamedById };
+    try {
+      const rows = await this.driver.all(this.paths.chatDb, `
+        SELECT r.session_id, r.record_json, r.adopted_native_id,
+          b.session_id IS NOT NULL AS background,
+          ${submissionColumn(schema, 'r.session_id', true)}
+        FROM agent_session_records r
+        LEFT JOIN journal_chat_state s ON s.session_id = r.session_id
+        LEFT JOIN agent_session_background b ON b.session_id = r.session_id`, []);
+      const matches = [];
+      for (const row of rows) {
+        const session = searchSessionRecord(row);
+        session.background = Boolean(row.background);
+        for (const id of [session.sessionId, ...session.nativeIds]) {
+          if (id) allRenamedById.set(id.toLowerCase(), session);
+        }
+        if (session.background || !session.title) continue;
+        const score = scoreTextMatch({ ...session, summary: session.lastAssistantMessage }, tokens, query);
+        if (score) matches.push({ session, score });
+      }
+      matches.sort((a, b) => b.score - a.score || b.session.updatedAt - a.session.updatedAt);
+      const sessions = matches.slice(0, limit).map(({ session }) => ({
+        ...session, snippet: extractSearchSnippet(session.lastAssistantMessage, tokens),
+      }));
+      return { ok: true, sessions, allRenamedById };
+    } catch {
+      return { ok: false, sessions: [], allRenamedById };
+    }
+  }
+
+  async searchVaultIndex({ tokens = [], limit = 60, bodyFallback = false, recentBodySessions = 2000 } = {}) {
+    if (!tokens.length) return { ok: true, hits: [] };
+    if (!(await this.ensureVaultSearchSchema()).ok) return { ok: false, hits: [] };
+    const phraseTokens = [...tokens].sort((a, b) => b.length - a.length);
+    const patterns = phraseTokens.map(token => '%' + token.replace(/[\\%_]/g, '\\$&') + '%');
+    const maxHits = Math.min(60, Math.max(1, Math.trunc(Number(limit) || 60)));
+    const recentLimit = Math.max(1, Math.trunc(Number(recentBodySessions) || 2000));
+    // The first phase has no date cutoff. The body-only pass bounds the number of transcripts it scans.
+    const sources = bodyFallback ? `
+      recent AS MATERIALIZED (
+        SELECT s.* FROM sessions s WHERE ${vaultVisibleSession}
+        ORDER BY s.updated_at DESC, s.id DESC LIMIT ?
+      ),
+      candidates AS MATERIALIZED (
+        SELECT s.*, 0 AS title_match FROM recent s
+        WHERE EXISTS (SELECT 1 FROM ${vaultMessages}
+          WHERE m.session_row_id = s.id AND m.role IN ('user','assistant') AND ${vaultMessageMatch('(SELECT pattern FROM terms LIMIT 1)')})
+      )` : `
+      title_hits AS MATERIALIZED (
+        SELECT s.*, 1 AS title_match FROM sessions s
+        WHERE ${vaultVisibleSession}
+          AND NOT EXISTS (SELECT 1 FROM terms t WHERE NOT ${vaultLike('s.title', 't.pattern')})
+        ORDER BY s.updated_at DESC, s.id DESC LIMIT 60
+      ),
+      metadata_hits AS MATERIALIZED (
+        SELECT s.*, 0 AS title_match FROM sessions s
+        WHERE ${vaultVisibleSession}
+          AND s.id NOT IN (SELECT id FROM title_hits)
+          AND EXISTS (SELECT 1 FROM terms t WHERE ${vaultMetadataMatch('t.pattern')})
+        ORDER BY s.updated_at DESC, s.id DESC LIMIT 80
+      ),
+      candidates AS (SELECT * FROM title_hits UNION ALL SELECT * FROM metadata_hits)`;
+    try {
+      const rows = await this.driver.all(this.paths.vaultSearchDb, `
+        WITH terms(pattern) AS (VALUES ${patterns.map(() => '(?)').join(', ')}),
+        ${sources},
+        matches AS MATERIALIZED (
+          SELECT s.* FROM candidates s
+          WHERE s.title_match = 1 OR NOT EXISTS (
+            SELECT 1 FROM terms t WHERE NOT ${vaultMetadataMatch('t.pattern')}
+              AND NOT EXISTS (
+                SELECT 1 FROM ${vaultMessages}
+                WHERE m.session_row_id = s.id AND m.role IN ('user','assistant') AND ${vaultMessageMatch('t.pattern')}
+              )
+          )
+          ORDER BY s.title_match DESC, s.updated_at DESC, s.id DESC LIMIT ?
+        )
+        SELECT s.session_id, s.agent, s.title, s.cwd, s.updated_at, s.resume_command, m.role, m.ts, f.c0, f.c1
+        FROM matches s
+        LEFT JOIN messages m ON m.id = (
+          SELECT m.id FROM ${vaultMessages}
+          WHERE m.session_row_id = s.id AND m.role IN ('user','assistant')
+            AND EXISTS (SELECT 1 FROM terms t WHERE ${vaultMessageMatch('t.pattern')})
+          ORDER BY m.id DESC LIMIT 1
+        )
+        LEFT JOIN messages_fts_content f ON f.id = m.id
+        ORDER BY s.title_match DESC, s.updated_at DESC, s.id DESC`,
+        bodyFallback ? [...patterns, recentLimit, maxHits] : [...patterns, maxHits]);
+      const hits = rows.map(row => {
+        const snippet = extractSearchSnippet(row.c0, tokens) || extractSearchSnippet(row.c1, tokens);
+        return {
+          sessionId: row.session_id, agent: row.agent, title: row.title, cwd: row.cwd || '',
+          updatedAt: row.updated_at, resumeCommand: row.resume_command || '',
+          ...(snippet ? { evidence: { snippet, role: row.role, timestamp: row.ts } } : {}),
+        };
+      });
+      return { ok: true, hits };
+    } catch {
+      return { ok: false, hits: [] };
     }
   }
 
