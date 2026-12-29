@@ -194,24 +194,23 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
 }
 
 /* 聚焦或输入搜索时自动露出的工作区筛选条 */
-.ws-chips{display:flex;align-items:center;gap:5px;overflow-x:auto;padding-bottom:1px;scrollbar-width:none}
-.ws-chips::-webkit-scrollbar{display:none}
-.ws-chip{
-  flex:none;border:0;height:22px;padding:0 9px;border-radius:var(--r-pill);font-size:11px;font-weight:500;
-  background:var(--film);color:var(--ink-2);box-shadow:var(--control-edge);cursor:pointer;white-space:nowrap;
-}
-.ws-chip:hover{background:var(--film-hover);color:var(--ink)}
-.ws-chip.on{background:var(--accent-soft);color:var(--accent-text);font-weight:600;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent)}
+#ws-chips-bar:empty{display:none}
+#ws-chips-bar{display:flex;align-items:center;gap:8px;min-width:0}
+.ws-trigger{min-width:0;max-width:100%}
+.ws-trigger.selected,.ws-menu [aria-checked="true"] .ico{color:var(--accent-text)}
+.ws-trigger.selected,.ws-menu [aria-checked="true"]{font-weight:650}
+.ws-trigger span,.ws-menu span,.ws-menu small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-trigger .ico,#ws-chips-bar .ws-clear,.ws-menu .ico{flex:none}
 
 /* 顶栏 3 意图分段切换：现在 / 日程 / 历史 */
-.outliner-tabs{
+.outliner-tabs,.search-sort{
   --gap:2px;--index:0;
   display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--gap);min-width:0;
   padding:3px;border-radius:var(--r-m);background:var(--track-bg);box-shadow:var(--track-edge);
 }
 .outliner-tabs:has([data-tab="schedule"][aria-selected="true"]){--index:1}
 .outliner-tabs:has([data-tab="history"][aria-selected="true"]){--index:2}
-.outliner-tabs::before{
+.outliner-tabs::before,.search-sort::before{
   content:"";grid-area:1/1;border-radius:calc(var(--r-m) - 3px);pointer-events:none;
   background:var(--chip);box-shadow:var(--shadow-chip);
   transform:translateX(calc(var(--index) * (100% + var(--gap))));transition:transform var(--ease);
@@ -226,7 +225,7 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
 .ol-tab:first-child{grid-column:1}
 .ol-tab:hover{color:var(--ink)}
 .ol-tab[aria-selected="false"]:hover{background:var(--fill-soft)}
-.ol-tab[aria-selected="true"]{color:var(--ink);font-weight:650}
+.ol-tab[aria-selected="true"],.search-sort [aria-pressed="true"]{color:var(--ink);font-weight:650}
 .ol-tab[aria-selected="true"] .ico{color:var(--accent-text);stroke-width:2}
 .ico.group-icon,.ol-tab[aria-selected="true"] .ico.group-icon{stroke-width:1.85}
 .ol-tab .tab-cnt{
@@ -430,7 +429,9 @@ button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:va
 .list-desc{font-size:12px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .list-sub{font-size:11.5px;color:var(--faint);margin-top:2px;display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .list-ops{display:flex;align-items:center;gap:5px;flex:none}
-.search-sort{margin-left:auto;display:inline-flex;gap:3px;flex:none}
+.search-sort{margin-left:auto;flex:none;grid-template-columns:repeat(2,1fr);background:var(--fill-soft)}
+.search-sort .ol-tab{height:22px;padding:0 8px}
+.search-sort:has(:last-child[aria-pressed="true"]){--index:1}
 .search-status{padding:7px 10px;text-align:center;color:var(--muted);font-size:11.5px}
 .search-snippet{color:var(--muted);font-size:11.5px;line-height:1.45;overflow-wrap:anywhere}
 .search-snippet.preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:4px}
@@ -459,6 +460,13 @@ mark.hl{color:inherit;background:color-mix(in srgb,var(--accent) 22%,transparent
   background:var(--glass-float);-webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
   box-shadow:var(--shadow-2),var(--float-rim);display:grid;gap:2px;transform-origin:50% 0;
 }
+.pop-menu.ws-menu{max-height:240px;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,auto)}
+.ws-menu:has(input){grid-template-rows:auto auto auto auto minmax(0,auto)}
+.ws-menu .zm-field{margin-bottom:4px}
+.ws-menu .pop-item{min-width:0}
+.ws-menu .pop-item span{margin-right:auto}
+.ws-menu small{max-width:42%}
+.ws-options{overflow-y:auto;overscroll-behavior:contain;min-height:0}
 .pop-menu.above{transform-origin:50% 100%}
 .ctx-popover{
   position:fixed;z-index:90;width:min(256px,calc(100% - 16px));
@@ -743,7 +751,7 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
         <span class="zx-search-ico">
           <svg class="ico xs" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         </span>
-        <input type="search" id="session-search" class="zm-field" placeholder="搜会话、正文、灵感（不限时间）…" aria-label="搜索会话">
+        <input type="search" id="session-search" class="zm-field" placeholder="搜索" aria-label="搜索会话">
         <button type="button" class="zx-search-clear" id="search-clear" aria-label="清空搜索" title="清空搜索">
           <svg class="ico xxs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
@@ -815,7 +823,7 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
       <form id="idea-quick-form" class="idea-quick" autocomplete="off">
         <div class="idea-composer" id="idea-quick-field">
           <svg class="ico xs lead-ico" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-          <textarea id="note-text" rows="1" aria-label="写下想法或要办的事" placeholder="写下想法或要办的事…" maxlength="2000"></textarea>
+          <textarea id="note-text" rows="1" aria-label="写下想法或要办的事" placeholder="记一条灵感" maxlength="2000"></textarea>
           <div class="composer-bar">
             <div class="composer-tools-l">
               <button type="button" id="idea-quick-ws-btn" class="zm-btn xs idea-quick-ws" aria-label="选择默认目录" aria-expanded="false"></button>
@@ -832,7 +840,7 @@ body.has-dock .toast{bottom:calc(var(--dock-h, 66px) + 12px)}
           <div class="idea-quick-timer-inner">
             <div class="idea-timer-field">
               <svg class="ico xs lead-ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v5l3.2 2"/></svg>
-              <input id="note-at" class="zm-field" aria-label="自然时间提醒" placeholder="如 明天上午 10 点 / 30分钟后" autocomplete="off">
+              <input id="note-at" class="zm-field" aria-label="自然时间提醒" placeholder="如 明天 10:00" autocomplete="off">
               <button type="button" id="note-at-clear" class="idea-time-clear" aria-label="清除时间" hidden>
                 <svg class="ico xxs" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
               </button>
@@ -935,7 +943,7 @@ let activeTaskId = null;
 let pendingFocus = null;
 let focusClickSeq = 0;
 let expandedId = null;
-let openMenu = null; // { id, kind: 'defer' | 'more' | 'ctx', x?, y?, triggerEl? }
+let openMenu = null; // { kind, id?, triggerKey?, pinnedBottom?, x?, y? }
 let customDueTaskId = null;
 let searchQ = '';
 let searchFocused = false;
@@ -1405,28 +1413,13 @@ function render(){
   });
 
   // 聚焦搜索或有筛选条件时，在顶栏内轻露工作区筛选条
-  const wsBar = document.getElementById('ws-chips-bar');
+  renderWorkspaceBar();
   if (searchQ.trim() && wsFilter !== '__all__') {
     const scope = searchWorkspaceFilter();
     if (scope.wsFilter !== deepSearch.scope?.wsFilter || scope.wsPath !== deepSearch.scope?.wsPath) {
       scheduleHistorySearch(deepSearch, searchQ);
     }
   }
-  let nextWsBarHtml = '';
-  if (searchFocused || searchQ.trim() || wsFilter !== '__all__') {
-    const wsList = [...new Set(tasks.map(t => t.ws).filter(Boolean))];
-    const chips = [
-      { v: '__all__', l: '全部区' },
-      { v: '__current__', l: '当前区' },
-      ...wsList.map(w => ({ v: w, l: w.includes('/') ? w.split('/').pop() : w }))
-    ];
-    nextWsBarHtml = `<div class="ws-chips">${chips.map(c => `<button type="button" class="ws-chip ${wsFilter===c.v?'on':''}" data-ws="${esc(c.v)}" onmousedown="event.preventDefault()" onclick="onWsChange(this.dataset.ws)">${esc(c.l)}</button>`).join('')}</div>`;
-  }
-  if (nextWsBarHtml !== lastWsBarHtml) {
-    wsBar.innerHTML = nextWsBarHtml;
-    lastWsBarHtml = nextWsBarHtml;
-  }
-
   const field = document.activeElement;
   const editingInMain = mainEl.contains(field) && field instanceof HTMLInputElement;
   const selStart = editingInMain ? field.selectionStart : null;
@@ -1804,24 +1797,79 @@ function historyTime(ts, exact = false){
   return when.getFullYear() === now.getFullYear() ? day : when.getFullYear() + '-' + day;
 }
 
+function workspaceLabel(value){
+  return String(value || '').split(/[\\/]/).filter(Boolean).pop() || '';
+}
+
+function workspaceOptions(){
+  const options = new Map();
+  const paths = new Set();
+  function add(name, path = ''){
+    const key = name || workspaceLabel(path);
+    if (!key || (path && paths.has(path)) || options.get(key)?.path) return;
+    if (path) paths.add(path);
+    options.set(key, { label: workspaceLabel(key), path });
+  }
+  for (const item of board.tasks || []) add(item.ws, item.wsPath);
+  for (const item of board.archivedSessions || []) add(item.ws, item.wsPath);
+  for (const item of board.ideaWorkspaces || []) add(item.name, item.path);
+  return options;
+}
+
+function renderWorkspaceBar(){
+  const bar = document.getElementById('ws-chips-bar');
+  const opened = openMenu?.kind === 'workspace';
+  const selected = wsFilter !== '__all__';
+  const label = !selected ? '全部工作区' : wsFilter === '__current__' ? '当前工作区' : workspaceLabel(wsFilter);
+  const visible = searchFocused || searchQ.trim() || selected || opened;
+  const html = visible ? `<button type="button" class="zm-btn sm ws-trigger${selected ? ' selected' : ''}" data-pop-trigger="workspace" aria-haspopup="menu" onmousedown="event.preventDefault()" onclick="toggleWorkspaceMenu()">${I.folderXs}<span>${esc(label)}</span>${I.chev}</button>
+    ${selected ? '<button type="button" class="zm-btn sm ws-clear" aria-label="清除工作区筛选" onclick="onWsChange(\'__all__\')">清除</button>' : ''}` : '';
+  if (html !== lastWsBarHtml) {
+    bar.innerHTML = html;
+    lastWsBarHtml = html;
+  }
+  bar.firstElementChild?.setAttribute('aria-expanded', String(opened));
+}
+
+function workspaceMenuHtml(){
+  const options = workspaceOptions();
+  const current = (board.tasks || []).find(t => t.id === activeTaskId);
+  const currentName = workspaceLabel(current?.ws || current?.wsPath);
+  const option = (key, label, detail = '') => `<button type="button" class="pop-item" role="menuitemradio"
+    data-ws="${esc(key)}" aria-checked="${wsFilter === key}" onclick="onWsChange(this.dataset.ws)">
+    <span>${esc(label)}</span>${detail ? '<small>' + esc(detail) + '</small>' : ''}${wsFilter === key ? I.check : ''}</button>`;
+  return `<div class="pop-menu ws-menu" role="menu" aria-label="工作区">
+    ${options.size > 6 ? '<input class="zm-field" aria-label="筛工作区" placeholder="筛工作区" oninput="filterWorkspaces(this)">' : ''}
+    ${option('__all__', '全部工作区')}${option('__current__', '当前工作区', currentName)}
+    <div class="pop-sep"></div>
+    <div class="ws-options">${[...options].map(([key, item]) => option(key, item.label)).join('')}</div>
+  </div>`;
+}
+
+function filterWorkspaces(input){
+  const query = input.value.trim().toLowerCase();
+  const list = input.parentElement.querySelector('.ws-options');
+  for (const button of list.children) button.hidden = !button.dataset.ws.toLowerCase().includes(query);
+  list.scrollTop = 0;
+}
+
 function searchWorkspaceFilter(){
   if (wsFilter !== '__current__') {
-    const selected = (board.tasks || []).find(task => task.ws === wsFilter);
-    return { wsFilter, wsPath: selected?.wsPath || '' };
+    if (wsFilter === '__all__') return { wsFilter, wsPath: '' };
+    return { wsFilter, wsPath: workspaceOptions().get(wsFilter)?.path || '' };
   }
   const current = (board.tasks || []).find(task => task.id === activeTaskId);
   return { wsFilter: current?.workspaceId || current?.ws || '__all__', wsPath: current?.wsPath || '' };
 }
 
-function matchesItemWorkspace(item){
+function matchesItemWorkspace(item, scope){
   if (wsFilter === '__all__') return true;
-  const current = (board.tasks || []).find(task => task.id === activeTaskId);
   const workspace = item.ws || item.wsName || '';
   if (workspace && matchWsFilter(workspace)) return true;
   const folder = item.wsPath || item.folder || '';
-  const root = searchWorkspaceFilter().wsPath;
+  const root = scope.wsPath;
   const repoRoot = value => value.split(/\/(?:\.claude\/worktrees|\.worktrees|\.orca\/worktrees)\//)[0];
-  const shortName = wsFilter === '__current__' ? current?.ws : wsFilter;
+  const shortName = wsFilter === '__current__' ? (board.tasks || []).find(task => task.id === activeTaskId)?.ws : wsFilter;
   return Boolean(folder && (root && (folder === root || folder.startsWith(root + '/') || repoRoot(folder) === repoRoot(root))
     || shortName && (repoRoot(folder).endsWith('/' + shortName) || folder.split('/').includes(shortName))));
 }
@@ -1909,8 +1957,7 @@ window.loadOlderHistory = async () => {
 function searchSortButtons(state, place){
   return '<span class="search-sort" role="group" aria-label="搜索结果排序">' +
     [['relevance', '相关度'], ['newest', '最新']].map(([key, label]) =>
-      '<button type="button" class="ws-chip ' + (state.sort === key ? 'on' : '') +
-      '" aria-pressed="' + (state.sort === key) + '" onclick="onSearchSort(\'' + place + '\',\'' + key + '\')">' + label + '</button>'
+      `<button type="button" class="ol-tab" aria-pressed="${state.sort === key}" onclick="onSearchSort('${place}','${key}')">${label}</button>`
     ).join('') + '</span>';
 }
 
@@ -1925,12 +1972,12 @@ function matchesArchiveQuery(item, query){
   return searchMatches(query, item.title, item.providerTitle, item.ws, item.wsPath, item.engine);
 }
 
-function matchingArchiveRows(state, query, scoped = false){
+function matchingArchiveRows(state, query, scope){
   const archived = board.archivedSessions || [];
   const keptIds = new Set(archived.filter(item => item.stillOpen).map(item => item.id));
   const cached = archived.filter(item => !item.stillOpen &&
-    (!scoped || matchesItemWorkspace(item)) && matchesArchiveQuery(item, query));
-  if (!query && scoped) return cached;
+    (!scope || matchesItemWorkspace(item, scope)) && matchesArchiveQuery(item, query));
+  if (!query && scope) return cached;
   const closed = state.items.filter(item => !item.stillOpen && !keptIds.has(item.id));
   if (!closed.length && !state.hasMore) return cached;
   return closed;
@@ -1970,7 +2017,7 @@ function renderHistory(){
   html += `<div class="zx-sec">
     <div class="zx-sec-head"><span class="zx-sec-l">${I.history}<span>已关会话</span></span>${q ? searchSortButtons(historySearch, 'history') : ''}</div>
     <div class="zx-card">
-      <div class="archive-search-bar"><div class="zx-search-wrap"><span class="zx-search-ico">${I.search}</span><input type="search" id="archive-search" class="zm-field" value="${esc(archiveQ)}" oninput="if (!event.isComposing) onArchiveSearch(this.value)" aria-label="搜索已关会话" placeholder="搜全部历史与正文（不限时间）…"></div></div>
+      <div class="archive-search-bar"><div class="zx-search-wrap"><span class="zx-search-ico">${I.search}</span><input type="search" id="archive-search" class="zm-field" value="${esc(archiveQ)}" oninput="if (!event.isComposing) onArchiveSearch(this.value)" aria-label="搜索已关会话" placeholder="搜索历史"></div></div>
       ${rows.length ? rows.map(a => renderClosedHistory(a, q)).join('') : (!q || !historySearch.pending ? `<div class="empty-state">${q ? '没有匹配的已关会话' : '暂无已关会话'}</div>` : '')}
       ${q ? searchFooter(historySearch, 'history') : `${olderHistory.message ? `<div class="search-status" role="status">${esc(olderHistory.message)}</div>` : ''}${olderHistory.hasMore ? `<div class="search-status"><button type="button" class="zm-btn xs" ${olderHistory.pending ? 'disabled' : ''} onclick="loadOlderHistory()">${olderHistory.pending ? '加载中…' : '加载更早会话'}</button></div>` : ''}`}
     </div>
@@ -1979,16 +2026,17 @@ function renderHistory(){
 }
 
 function renderSearchResults(){
+  const scope = searchWorkspaceFilter();
   const q = searchQ.trim();
-  const tasks = (board.tasks || []).filter(t => matchesItemWorkspace(t) && (deepSearch.activeSnippets[t.id] ||
+  const tasks = (board.tasks || []).filter(t => matchesItemWorkspace(t, scope) && (deepSearch.activeSnippets[t.id] ||
     searchMatches(q, t.title, t.providerTitle, t.next, t.ws, t.wsPath, t.waitPerson, t.due, t.engine)));
-  const findIdeas = notes => notes.filter(n => matchesItemWorkspace(n) && searchMatches(q, n.text, n.context, n.wsName, n.folder, n.dueLabel));
+  const findIdeas = notes => notes.filter(n => matchesItemWorkspace(n, scope) && searchMatches(q, n.text, n.context, n.wsName, n.folder, n.dueLabel));
   const ideas = findIdeas(board.notes || []);
   const doneIdeas = q ? findIdeas(board.doneNotes || []) : [];
   const meetings = q ? (board.meetings || []).filter(m => searchMatches(q, m.title, m.time, m.location)) : [];
-  const arch = matchingArchiveRows(deepSearch, q, true);
+  const arch = matchingArchiveRows(deepSearch, q, scope);
   const indexedIds = new Set(deepSearch.items.map(item => item.id));
-  const kept = (board.archivedSessions || []).filter(item => item.stillOpen && matchesItemWorkspace(item) &&
+  const kept = (board.archivedSessions || []).filter(item => item.stillOpen && matchesItemWorkspace(item, scope) &&
     (matchesArchiveQuery(item, q) || indexedIds.has(item.id)));
   const section = (label, rows, sort = '') => `<div class="zx-sec"><div class="zx-sec-head"><span class="zx-sec-l"><span>${label}</span></span>${sort}</div><div class="zx-card">${rows}</div></div>`;
   const lightRow = (title, detail, action = '') => `<div class="list-row"><div class="list-main"><div class="list-title">${highlightSearch(title, q)}</div>${detail ? `<div class="list-sub">${highlightSearch(detail, q)}</div>` : ''}</div>${action}</div>`;
@@ -2244,7 +2292,7 @@ function renderIdeaCardItem(n){
         <div class="idea-timer-row">
           <label class="idea-field-wrap">
             <svg class="ico xs lead-ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 7v5l3.2 2"/></svg>
-            <input id="idea-edit-time-in" class="zm-field" value="${esc(ideaEditTimeText)}" placeholder="如 明天上午 10 点 / 12-28 10:00" oninput="onIdeaEditTimeInput(this.value)" onkeydown="onIdeaEditTimeKey(event,'${esc(n.id)}')">
+            <input id="idea-edit-time-in" class="zm-field" value="${esc(ideaEditTimeText)}" placeholder="如 明天 10:00" oninput="onIdeaEditTimeInput(this.value)" onkeydown="onIdeaEditTimeKey(event,'${esc(n.id)}')">
           </label>
           <button type="button" class="zm-btn xs pri" onclick="doSaveIdeaTime('${esc(n.id)}')">${I.check}保存</button>
           ${n.wakeAt
@@ -2256,7 +2304,7 @@ function renderIdeaCardItem(n){
     } else if (ideaDrawerMode === 'content') {
       subEditorHtml = `<div class="idea-sub-editor">
         <input id="idea-edit-title-in" class="zm-field" value="${esc(ideaEditTitle)}" placeholder="灵感标题" oninput="ideaEditTitle=this.value">
-        <textarea id="idea-edit-body-in" class="zm-field zm-area" placeholder="补充背景、定位或完成标准（可选）" oninput="ideaEditBody=this.value">${esc(ideaEditBody)}</textarea>
+        <textarea id="idea-edit-body-in" class="zm-field zm-area" placeholder="补充细节" oninput="ideaEditBody=this.value">${esc(ideaEditBody)}</textarea>
         <div class="idea-editor-ops">
           <button type="button" class="zm-btn xs" onclick="toggleIdeaSubMode('${esc(n.id)}','')">${I.x}取消</button>
           <button type="button" class="zm-btn xs pri" onclick="doSaveIdeaContent('${esc(n.id)}')">${I.check}保存</button>
@@ -2462,10 +2510,11 @@ function renderClosedHistory(a, query = ''){
 function renderDrawer(t){
   if (t.historyRow) {
     const open = renderOpenButton(t);
+    const workspace = workspaceLabel(t.ws || t.wsPath);
     const copy = t.resumeCommand ? '<button type="button" class="zm-btn sm" onclick="copyArchivedResume(this.closest(\'[data-id]\').dataset.id)">复制恢复命令</button>' : '';
     return `<div class="task-drawer">
       ${t.providerTitle && t.providerTitle !== t.title ? `<div class="drawer-info">原标题 ${highlightSearch(t.providerTitle, t.searchQuery)}</div>` : ''}
-      ${t.wsPath ? `<div class="drawer-info">${esc(t.wsPath)}</div>` : ''}
+      ${workspace ? `<div class="drawer-info">${esc(workspace)}</div>` : ''}
       ${t.archivedAt ? `<div class="drawer-info">${esc(historyTime(t.archivedAt, true))}</div>` : ''}
       ${t.snippet ? `<div class="search-snippet">${highlightSearch(t.snippet, t.searchQuery, true)}</div>` : ''}
       <div class="task-actions">${open + copy || '<span class="drawer-info">这条历史没有可用的打开入口</span>'}</div>
@@ -2489,7 +2538,7 @@ function renderDrawer(t){
     ${t.waitChannel ? `<div class="drawer-info"><span>${t.waitUnsent ? '待发出' : '等待'}：<b>${esc(t.waitPerson)}</b>（${esc(t.waitChannel)}）${t.waitSummary ? ` · ${esc(t.waitSummary)}` : ''}${t.waitOverLimit ? ' · 已超 30 天监听上限，请决定结束或重跟' : ''}</span></div>` : ''}
     ${infoParts.length ? `<div class="drawer-info">${infoParts.join('<span class="drawer-sep">·</span>')}</div>` : ''}
     ${customDueTaskId === t.id ? `<div class="custom-input-row">
-      <input id="due-in-${esc(t.id)}" class="zm-field" value="${esc(t.due || '')}" placeholder="截止时间，如 12-25 18:00（留空取消）" onkeydown="onDueKeydown(event,'${esc(t.id)}')">
+      <input id="due-in-${esc(t.id)}" class="zm-field" value="${esc(t.due || '')}" placeholder="如12-25 18:00" onkeydown="onDueKeydown(event,'${esc(t.id)}')">
       <button type="button" class="zm-btn sm${t.tabClosed ? '' : ' pri'}" onclick="submitDue('${esc(t.id)}')">${I.check}保存</button>
     </div>` : ''}
     ${actions}
@@ -2602,7 +2651,7 @@ function renderTaskItem(t){
     : `<span class="closed-state">${I.dot}已收起</span>`;
   const etaLabel = fmtEtaLabel(t);
   const cleanNext = stripDupEta(t.next, t.eta);
-  const metaRight = [shortWs ? `<span class="ws-muted">${esc(shortWs)}</span>` : '', etaLabel ? esc(etaLabel) : ''].filter(Boolean).join(' · ');
+  const metaRight = [shortWs && !(t.historyRow && isExp) ? `<span class="ws-muted">${esc(shortWs)}</span>` : '', etaLabel ? esc(etaLabel) : ''].filter(Boolean).join(' · ');
 
   return `<div class="task-item ${t.tabClosed ? 'is-closed' : ''} ${isReading ? 'reading-row' : (isAct ? 'active-chat' : '')} ${isExp ? 'expanded' : ''} ${isBusy ? 'is-busy' : ''} ${isLanded ? 'just-moved' : ''}" data-id="${esc(t.id)}">
     <div class="task-row" onclick="${t.historyRow ? 'doViewArchived' : 'doFocus'}(this.closest('[data-id]').dataset.id)" ${t.historyRow ? '' : `oncontextmenu="openContextMenu(event,this.closest('[data-id]').dataset.id)"`}>
@@ -2617,7 +2666,7 @@ function renderTaskItem(t){
         </div>
       </div>
       <div class="task-line2"><span class="task-next">${highlightSearch(cleanNext, t.searchQuery)}</span><span class="task-eta">${metaRight}</span></div>
-      ${t.snippet ? `<div class="search-snippet preview">${highlightSearch(t.snippet, t.searchQuery, true)}</div>` : ''}
+      ${t.snippet && !(t.historyRow && isExp) ? `<div class="search-snippet preview">${highlightSearch(t.snippet, t.searchQuery, true)}</div>` : ''}
     </div>
     ${isExp ? renderDrawer(t) : ''}
   </div>`;
@@ -2783,7 +2832,16 @@ function renderPortalMenu(animate = false){
     layer.innerHTML = '';
     return;
   }
-  const html = buildPortalMenuHtml(openMenu);
+  // 看板刷新时保留正在输入的筛词、光标和列表滚动位置。
+  const workspace = openMenu.kind === 'workspace';
+  if (layer.firstElementChild?.classList.contains('ws-menu')) {
+    if (workspace) {
+      positionPopMenu(layer.firstElementChild);
+      return;
+    }
+    renderWorkspaceBar();
+  }
+  const html = workspace ? workspaceMenuHtml() : buildPortalMenuHtml(openMenu);
   if (!html) {
     openMenu = null;
     layer.innerHTML = '';
@@ -2793,10 +2851,10 @@ function renderPortalMenu(animate = false){
   const pop = layer.firstElementChild;
   if (!pop) return;
   positionPopMenu(pop);
-  if (animate) {
+  if (animate && openMenu) {
     pop.classList.add('enter');
     if (openMenu.kind !== 'ctx' && openMenu.kind !== 'ctxpop') {
-      pop.querySelector('.pop-item')?.focus({preventScroll:true});
+      pop.querySelector('input, .pop-item')?.focus({preventScroll:true});
     }
   }
 }
@@ -2836,7 +2894,8 @@ function positionPopMenu(menuEl){
   const trigger = document.querySelector(`[data-pop-trigger="${CSS.escape(key)}"]`);
   if (!trigger) { closePopMenu(); return; }
   const anchor = trigger.getBoundingClientRect();
-  const headerBottom = document.querySelector('.zx-header').getBoundingClientRect().bottom;
+  const workspace = openMenu.kind === 'workspace';
+  const headerBottom = workspace ? 0 : document.querySelector('.zx-header').getBoundingClientRect().bottom;
   if (anchor.bottom <= headerBottom || anchor.top >= vh) {
     closePopMenu();
     return;
@@ -2853,7 +2912,7 @@ function positionPopMenu(menuEl){
     : Math.max(edge, Math.min(anchor.left, vw - mw - edge));
   menu.classList.toggle('above', up);
   menu.style.left = left + 'px';
-  menu.style.maxHeight = Math.max(0, Math.floor(available)) + 'px';
+  menu.style.maxHeight = Math.max(0, Math.floor(workspace ? Math.min(240, available) : available)) + 'px';
   const top = up ? anchor.top - gap - menu.offsetHeight : anchor.bottom + gap;
   menu.style.top = (overlay ? headerBottom + edge : top) + 'px';
 }
@@ -2863,6 +2922,11 @@ function closePopMenu(restoreFocus = false){
   openMenu = null;
   const layer = document.getElementById('portal-layer');
   if (layer) layer.innerHTML = '';
+  if (prev?.kind === 'workspace') {
+    renderWorkspaceBar();
+    if (restoreFocus) document.querySelector('.ws-trigger')?.focus({preventScroll:true});
+    return;
+  }
   if (prev && prev.kind !== 'ctx' && !prev.pinnedBottom) {
     const key = prev.triggerKey || `${prev.id}:${prev.kind}`;
     const trigger = document.querySelector(`[data-pop-trigger="${CSS.escape(key)}"]`);
@@ -2899,7 +2963,15 @@ window.switchTab = tab => {
   closePopMenu();
   render();
 };
+window.toggleWorkspaceMenu = () => {
+  if (openMenu?.kind === 'workspace') return closePopMenu();
+  closePopMenu();
+  openMenu = { kind: 'workspace', triggerKey: 'workspace' };
+  renderWorkspaceBar();
+  renderPortalMenu(true);
+};
 window.onWsChange = v => {
+  closePopMenu();
   wsFilter = v;
   scheduleHistorySearch(deepSearch, searchQ);
   render();
@@ -3683,15 +3755,15 @@ window.doDeleteIdea = async id => {
 /* 顶栏直接输入搜索框事件 */
 const searchInput = document.getElementById('session-search');
 document.getElementById('search-clear').addEventListener('click', () => clearSearchFilter());
-searchInput.addEventListener('focus', () => { searchFocused = true; render(); });
-searchInput.addEventListener('blur', () => {
-  setTimeout(() => {
-    if (document.activeElement !== searchInput) {
-      searchFocused = false;
-      render();
-    }
-  }, 120);
-});
+searchInput.addEventListener('focus', () => { searchFocused = true; renderWorkspaceBar(); });
+const workspaceBar = document.getElementById('ws-chips-bar');
+function leaveSearchBar(e){
+  searchFocused = e.relatedTarget === searchInput;
+  // 点到下一行时等点击落下再收起，避免目标在按下和松开之间移位。
+  if (!workspaceBar.contains(e.relatedTarget)) setTimeout(renderWorkspaceBar, 120);
+}
+workspaceBar.addEventListener('focusout', leaveSearchBar);
+searchInput.addEventListener('blur', leaveSearchBar);
 function updateTopSearch(){
   if (searchQ === searchInput.value) return;
   searchQ = searchInput.value;
@@ -3899,6 +3971,7 @@ document.getElementById('idea-quick-form')?.addEventListener('submit', async e =
   toast(wakeTs > 0 ? `已记录，将在 ${wakeLabel} 亮灯提醒` : '已记录到灵感池');
 });
 document.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Escape') {
     if (ideaPicker) {
       ideaPicker = null;
@@ -3931,7 +4004,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (!openMenu || !['ArrowUp','ArrowDown'].includes(e.key)) return;
-  const items = [...document.querySelectorAll('#portal-layer .pop-item')];
+  const items = [...document.querySelectorAll('#portal-layer .pop-item:not([hidden]):enabled')];
   if (!items.length) return;
   e.preventDefault();
   const index = items.indexOf(document.activeElement);
