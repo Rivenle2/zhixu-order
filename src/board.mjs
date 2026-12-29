@@ -146,6 +146,7 @@ export function createPaths(homeDir = os.homedir(), env = process.env) {
     calLanding: localTool('calLanding', 'ZHIXU_CAL_LANDING'),
     waitingLedgerPath: env.WAITING_LEDGER_PATH || path.join(homeDir, '.claude', 'state', 'waiting_ledger.jsonl'),
     waitingLedgerTool: localTool('waitingLedgerTool', 'ZHIXU_WAITING_LEDGER_TOOL'),
+    replyWatchStatePath: path.join(env.REPLY_WATCH_STATE || path.join(homeDir, '.claude', 'state', 'reply_watch'), 'waits.json'),
     replyWatchTool: localTool('replyWatchTool', 'ZHIXU_REPLY_WATCH_TOOL'),
     devDir: path.join(homeDir, 'dev'),
     meetingsEntry: localTool('meetingsEntry', 'ZHIXU_MEETINGS_ENTRY'),
@@ -159,6 +160,25 @@ export function readJson(filePath, fallback) {
     }
   } catch {}
   return fallback;
+}
+
+function loadWaitWatchState(filePath) {
+  return readJson(filePath, {}) || {};
+}
+
+function waitWatchFields(wait, watchState, waitUnbound = false) {
+  const checked = watchState[wait?.wait_id]?.checked;
+  return {
+    waitChat: typeof wait?.chat === 'string' ? wait.chat.trim() : '',
+    waitCheckedAt: Number.isFinite(checked) && checked > 0 ? checked : 0,
+    waitUnbound,
+  };
+}
+
+const UNBOUND_WAIT_NEXT = '未绑定自动监听 · 展开选择最近聊过的群或联系人';
+
+function hasWaitingSummary(parsed) {
+  return parsed.headFamily === 'ext' || parsed.tailKind === 'waiting';
 }
 
 function workspaceProfileWithSettings(localProfile, pluginSettings) {
@@ -1512,6 +1532,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   const replyDueMap = replyCheckState.dueByKey;
   const deliveryAckWoken = loadOrcaDeliveryAcks(paths, nowSec);
 
+  const watchState = loadWaitWatchState(paths.replyWatchStatePath);
   const openWaits = loadOpenWaits(paths.waitingLedgerPath);
   const waitsByKey = new Map();
   for (const w of openWaits) {
@@ -1896,7 +1917,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     let unsentStale24h = false;
     const waitPick = sentWaits[0] || unsentWaits[0];
     if (waitPick) {
-      waitPerson = String(waitPick.target || waitPick.target_person || waitPick.person || waitPick.who || '对方');
+      waitPerson = String(waitPick.target || waitPick.target_person || waitPick.person || waitPick.who || waitPick.chat || '对方');
       waitChannel = normalizeWaitChannel(waitPick.channel, profile);
       waitSummary = String(waitPick.question_summary || waitPick.subject || waitPick.chat || '').trim();
       waitSince = normalizeTs(waitPick.sent_ts || waitPick.created_at || waitPick.registered_at || waitPick.at, nowSec);
@@ -2048,6 +2069,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       else if (decision.phase === LIVE_PHASE.HALTED) eta = decision.reason;
     }
 
+    const waitUnbound = decision.seg === 'wait' && isManualWait && waits.length === 0;
     let nextDisplay = protectedClosing
       ? (parsed.summary || parsed.next || '已收尾，点开查看')
       : ((decision.seg === 'closing' && parsed.summary) || parsed.next || '点开查看会话进展');
@@ -2065,6 +2087,8 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
         nextDisplay = waitSummary
           ? `等 ${waitPerson}（${waitChannel}${countNote}）：${waitSummary}`
           : `等 ${waitPerson}（${waitChannel}${countNote}）回复`;
+      } else if (waitUnbound && !hasWaitingSummary(parsed)) {
+        nextDisplay = UNBOUND_WAIT_NEXT;
       } else if (decision.seg === 'me' && unsent && waitPerson
           && (!parsed.next || isNoNextStep(parsed.next) || parsed.tailKind === 'none')) {
         const draft = unsentWaits[0];
@@ -2108,6 +2132,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       compacted,
       unverifiedReply,
       hasNewReply: false,
+      ...waitWatchFields(waitPick, watchState, waitUnbound),
       waitChannel,
       waitPerson,
       waitSummary,
@@ -2385,7 +2410,19 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const pinnedAt = Number(pinRec?.at) || 0;
     const pullForDue = shouldPullForDeadline24h(dueTs, waitSince, nowSec);
     const seg = pullForDue ? 'me' : 'wait';
-    const nextDisplay = parsed.next || parsed.summary || '点这里展开操作';
+    const waits = waitsForSession(key, nativeId);
+    const sentWaits = waits.filter((wait) => !isUnsentWait(wait));
+    const waitPick = sentWaits[0] || waits[0];
+    const waitPerson = waitPick ? String(waitPick.target || waitPick.target_person || waitPick.person || waitPick.who || waitPick.chat || '对方') : '';
+    const waitChannel = waitPick ? normalizeWaitChannel(waitPick.channel, profile) : '';
+    const waitSummary = String(waitPick?.question_summary || waitPick?.subject || waitPick?.chat || '').trim();
+    const waitUnbound = seg === 'wait' && waits.length === 0;
+    let nextDisplay = parsed.next || parsed.summary || '点这里展开操作';
+    if (seg === 'wait' && sentWaits.length) {
+      nextDisplay = `等 ${waitPerson}（${waitChannel}）${waitSummary ? `：${waitSummary}` : '回复'}`;
+    } else if (waitUnbound && !hasWaitingSummary(parsed)) {
+      nextDisplay = UNBOUND_WAIT_NEXT;
+    }
     const eta = pullForDue ? (parsed.eta || '截止临近') : (waitDays >= 0.5 ? `已等 ${waitDays} 天` : '等待回复');
 
     tasks.push({
@@ -2428,15 +2465,17 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       ctxMax: Math.trunc(CONTEXT_MAX_TOKENS / 1000),
       cacheLeftMin: 0,
       compacted: false,
-      waitChannel: '',
-      waitPerson: '',
-      waitSummary: '',
+      ...waitWatchFields(waitPick, watchState, waitUnbound),
+      waitChannel,
+      waitPerson,
+      waitSummary,
+      isManualWait: true,
       waitDays,
       waitSince,
       waitBlocked,
       waitAged,
       waitOverLimit,
-      waitUnsent: false,
+      waitUnsent: Boolean(waitPick && !sentWaits.length),
       unsentStale24h: false,
       aiElapsedMin: 0,
       activeWorkerCount: 0,
@@ -2499,7 +2538,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     if (excludeWorkerBySid(sid)) continue;
     const rawWaitTitle = String(w0.title || w0.subject || '').trim();
     const waitSummary = String(w0.question_summary || w0.subject || w0.chat || '').trim();
-    const waitPerson = String(w0.target || w0.target_person || w0.person || w0.who || '对方').trim();
+    const waitPerson = String(w0.target || w0.target_person || w0.person || w0.who || w0.chat || '对方').trim();
     const waitChannel = normalizeWaitChannel(w0.channel, profile);
     const title = String(
       closed?.title
@@ -2655,6 +2694,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       ctxMax: Math.trunc(CONTEXT_MAX_TOKENS / 1000),
       cacheLeftMin: 0,
       compacted: false,
+      ...waitWatchFields(w0, watchState),
       waitChannel,
       waitPerson,
       waitSummary,
@@ -2827,6 +2867,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
           runningStartSec: isRunning ? runningStartSec : 0,
           aiStartLabel: isRunning ? formatStaticStartClock(runningStartSec) : '',
           hasNewReply: isReplyWoken,
+          waitUnbound: false,
           unverifiedReply: hasUnverified,
           seen: false,
           autoDismissed: false,
@@ -3425,6 +3466,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   return {
     ok: true,
     generatedAt: nowSec,
+    hasReplyWatchTool: Boolean(paths.replyWatchTool),
     focusedSessionId,
     focusedTabNonChat: nonChatActiveTab,
     htmlBrowserWorktreeId: nonChatActiveTab ? profileFocus.activeBrowserTab?.worktreeId || '' : '',

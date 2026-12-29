@@ -455,26 +455,49 @@ async function resolveWaitsForSession(paths, key, nativeId = '') {
   return count;
 }
 
-async function startWatchingMovedWait(paths, key, nativeId) {
+async function readReplyWatchResult(paths, args) {
   const tool = paths.replyWatchTool;
-  if (!tool || !fs.existsSync(tool)) return;
-  const aliases = new Set([...waitSessionAliases(key), ...waitSessionAliases(nativeId)]);
-  const waits = loadOpenWaits(paths.waitingLedgerPath).filter((row) => {
-    const rowKey = String(row.session_id || row.session_key || '');
-    return waitSessionAliases(rowKey).some((alias) => aliases.has(alias));
-  });
-  const sentKeys = new Set([key]);
-  for (const wait of waits.filter(isUnsentWait)) {
-    sentKeys.add(String(wait.session_id || wait.session_key));
+  if (!tool || !fs.existsSync(tool)) return null;
+  try {
+    const result = await execFileAsync(PYTHON_BIN, ['-B', tool, ...args], { timeout: 8_000 });
+    // A tool may return structured details even when the operation fails.
+    const payload = JSON.parse(result.stdout);
+    return !result.ok && payload?.ok === true ? null : payload;
+  } catch {
+    return null;
   }
-  for (const session of sentKeys) {
-    await execFileAsync(PYTHON_BIN, ['-B', tool, 'sent', '--session', session]);
-  }
-  if (waits.length === 0) {
-    await execFileAsync(PYTHON_BIN, [
-      '-B', tool, 'bind-session', '--session', key, ...(nativeId ? ['--native-id', nativeId] : []),
-    ]);
-  }
+}
+
+function normalizeWaitCandidates(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((row) => typeof row?.chat_id === 'string' && row.chat_id.trim()
+      && typeof row.chat === 'string' && row.chat.trim()).slice(0, 3).map((row) => ({
+    chat_id: row.chat_id,
+    chat: row.chat,
+    last_mine_ts: Number(row.last_mine_ts) || 0,
+    last_mine_preview: String(row.last_mine_preview || ''),
+    replied_count: Number(row.replied_count) || 0,
+  }));
+}
+
+async function startWatchingMovedWait(paths, key, nativeId, { title, ws, chatId } = {}) {
+  if (!paths.replyWatchTool) return null;
+  const result = await readReplyWatchResult(paths, [
+    'bind-session', '--session', key,
+    ...(nativeId ? ['--native-id', nativeId] : []),
+    ...(title ? ['--title', title] : []),
+    ...(ws ? ['--ws', ws] : []),
+    ...(chatId ? ['--chat-id', chatId] : []),
+  ]);
+  return {
+    ok: result?.ok === true,
+    action: String(result?.action || 'unmatched'),
+    chat: String(result?.chat || ''),
+    delivered: result?.delivered === true,
+    repliedCount: Number(result?.replied_count) || 0,
+    reason: String(result?.reason || ''),
+    candidates: normalizeWaitCandidates(result?.candidates),
+  };
 }
 
 function maybeRefreshMeetingsAsync(paths) {
@@ -730,6 +753,7 @@ export function snapshotSignature(snap) {
   return JSON.stringify({
     updateNotice: snap.updateNotice,
     focusedSessionId: snap.focusedSessionId,
+    hasReplyWatchTool: snap.hasReplyWatchTool,
     focusedTabNonChat: Boolean(snap.focusedTabNonChat),
     linkedHtmlSessionId: snap.linkedHtmlSession?.id || '',
     linkedHtmlArchived: Boolean(snap.linkedHtmlSession?.archived),
@@ -739,7 +763,7 @@ export function snapshotSignature(snap) {
       t.id, t.title, t.providerTitle || '', t.seg, t.phase, t.phaseReason, t.pendingCardKind, t.pendingCardCount, t.activeWorkerCount || 0,
       t.pinned, t.star, t.zap, t.due, t.next, t.eta,
       t.seg === 'closing' ? Boolean(t.seen) : false,
-      t.compacted,
+      t.compacted, t.waitChat, t.waitCheckedAt, t.waitUnbound, t.waitBindCandidates,
       Boolean(t.aiSlow), Boolean(t.unverifiedReply), Boolean(t.hasNewReply),
       // 仅对当前焦点会话保留精确 ctxK，非焦点会话按 10k 分桶避免后台工具调用引发整栏抖动
       t.isExactTab ? t.ctxK : Math.floor((t.ctxK || 0) / 10),
@@ -1566,6 +1590,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   let pendingRefresh = false;
   let pendingForcePost = false;
   let lastSnapshot = null;
+  const waitBindCandidates = new Map();
   let lastDisplaySnapshot = null;
   let lastSignature = '';
   let lastFocusedContext = null;
@@ -2079,6 +2104,14 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         const curBgChatSids = new Set(backgroundChats.map(ag => ag.sessionId));
         liveRegistry.gcClosedChats(curOpenChatSids, curBgChatSids);
       }
+      if (waitBindCandidates.size) {
+        const unboundTasks = new Map(snap.tasks.filter((t) => t.waitUnbound).map((t) => [t.id, t]));
+        for (const [key, entry] of waitBindCandidates) {
+          const task = unboundTasks.get(key);
+          if (task) task.waitBindCandidates = entry.candidates;
+          else waitBindCandidates.delete(key);
+        }
+      }
       snap.updateNotice = updates.notice;
       lastSnapshot = snap;
       let reviewPlan;
@@ -2391,6 +2424,11 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       {
         dir: path.dirname(paths.waitingLedgerPath),
         files: new Set([path.basename(paths.waitingLedgerPath)]),
+        delayMs: 180,
+      },
+      {
+        dir: path.dirname(paths.replyWatchStatePath),
+        files: new Set([path.basename(paths.replyWatchStatePath)]),
         delayMs: 180,
       },
       ...(paths.candidateFile ? [{
@@ -3063,11 +3101,18 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         closeAttempted: canAutoClose,
       };
     }
-    if (action === 'move_wait') {
-      void startWatchingMovedWait(paths, key, nativeId)
-        .then(() => requestRefresh('move_wait_watch', true)).catch(() => {});
+    let waitBind;
+    if (action === 'move_wait' && paths.replyWatchTool) {
+      waitBind = await startWatchingMovedWait(paths, key, nativeId, { title, ws });
+      if (waitBind?.ok) waitBindCandidates.delete(key);
+      if (waitBind?.action === 'pick_required' && waitBind.candidates.length && findUnboundWait(key)) {
+        waitBindCandidates.set(key, {
+          at: Date.now(), reason: waitBind.reason, candidates: waitBind.candidates,
+        });
+      }
+      await requestRefresh('move_wait_watch', true);
     }
-    return { ...r, landed: true, compacted, closedTab, closeAttempted: canAutoClose };
+    return { ...r, landed: true, compacted, closedTab, closeAttempted: canAutoClose, ...(waitBind ? { waitBind } : {}) };
   }
 
   async function safeMoveIntent(input, opts) {
@@ -3086,6 +3131,41 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   handlePanel('zhixu.move_wait', (input = {}) => safeMoveIntent(input, {
     action: 'move_wait', field: '转等别人回', target: 'wait', refreshReason: 'move_wait', reqSeq: ++focusRequestSeq,
   }));
+
+  function findUnboundWait(key) {
+    return lastSnapshot?.tasks?.find((task) => task.id === key && task.waitUnbound);
+  }
+
+  handlePanel('zhixu.bind_wait_chat', async (input = {}) => {
+    const id = String(input.id || '');
+    const chatId = String(input.chatId || '').trim();
+    const task = findUnboundWait(id);
+    if (!task || !chatId) return { ok: false, message: '该会话当前没有可补绑的等待' };
+    const result = await startWatchingMovedWait(paths, id, task.nativeId || input.nativeId, {
+      title: task.title || input.title, ws: task.ws || input.ws, chatId,
+    });
+    if (!result?.ok) return { ...result, ok: false, message: '未能绑定监听，请重试' };
+    waitBindCandidates.delete(id);
+    await requestRefresh('bind_wait_chat', true);
+    const { action, chat, delivered, repliedCount } = result;
+    const message = action === 'already_replied'
+      ? `对方已回复（${chat}），${delivered ? '已交回会话处理' : '已入队交回会话处理'}`
+      : (chat ? `正在盯 ${chat}` : '已绑定监听');
+    return { ok: true, action, chat, delivered, repliedCount, message };
+  });
+
+  handlePanel('zhixu.load_wait_candidates', async (input = {}) => {
+    const id = String(input.id || '');
+    const task = findUnboundWait(id);
+    if (!task) return { ok: false, message: '该会话当前没有可补绑的等待' };
+    const result = await readReplyWatchResult(paths, ['recent-chats', '--limit', '3', '--hours', '6']);
+    if (result?.ok !== true) return { ok: false, message: '最近聊天暂不可读，请重试' };
+    if (!findUnboundWait(id)) return { ok: false, message: '该会话当前没有可补绑的等待' };
+    const candidates = normalizeWaitCandidates(result.chats);
+    waitBindCandidates.set(id, { at: Date.now(), reason: '', candidates });
+    await requestRefresh('load_wait_candidates', true);
+    return { ok: true, accessible: result.accessible === true, candidates };
+  });
 
   handlePanel('zhixu.mark_wait_sent', async (input = {}) => {
     const key = String(input.id || '');
@@ -4164,7 +4244,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       .catch(() => {})
       .finally(() => { replyWatchInFlight = false; });
   };
-  const replyWatchInitTimer = setTimeout(triggerReplyWatch, 8_000);
+  const replyWatchInitTimer = setTimeout(triggerReplyWatch, 1_500);
   const replyWatchInterval = setInterval(triggerReplyWatch, 60_000);
 
   return {

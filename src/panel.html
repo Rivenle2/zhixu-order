@@ -415,6 +415,11 @@ button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:va
   display:flex;flex-direction:column;gap:7px;font-size:12px;
 }
 .drawer-info{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);line-height:1.45}
+.wait-bind{min-width:0}
+.drawer-info > span{min-width:0;overflow-wrap:anywhere}
+.wait-bind .zm-btn{max-width:100%;min-width:0}
+.wait-bind-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wait-bind-replied{flex-shrink:0;color:var(--warn)}
 .drawer-info b{color:var(--ink-2);font-weight:600}
 .drawer-sep{color:var(--line)}
 .task-actions{display:flex;align-items:center;gap:5px;flex-wrap:nowrap;min-width:0}
@@ -2522,6 +2527,34 @@ function renderClosedHistory(a, query = ''){
     searchQuery: query, next: [a.engine, historyTime(a.archivedAt)].filter(Boolean).join(' · ') });
 }
 
+function renderWaitBinding(t) {
+  if (!t.waitUnbound || !board.hasReplyWatchTool) return '';
+  const disabled = busyIds.has(t.id) ? 'disabled' : '';
+  const candidates = t.waitBindCandidates?.slice(0, 3) || [];
+  if (!candidates.length) {
+    return `<div class="drawer-info wait-bind"><button type="button" class="zm-btn sm" ${disabled}
+      onclick="doLoadWaitCandidates(this.closest('[data-id]').dataset.id)">读取最近聊天</button></div>`;
+  }
+  return `<div class="drawer-info wait-bind"><span>选个刚发过话的聊天开始盯：</span>${candidates.map(c =>
+    `<button type="button" class="zm-btn sm" ${disabled} data-chat-id="${esc(c.chat_id)}" title="${esc(c.last_mine_preview || c.chat)}"
+      onclick="doBindWaitChat(this.closest('[data-id]').dataset.id, this.dataset.chatId)">
+      <span class="wait-bind-name">${esc(c.chat)}</span>${c.replied_count > 0 ? '<small class="wait-bind-replied">已有回复</small>' : ''}
+    </button>`).join('')}</div>`;
+}
+
+function renderWaitInfo(t) {
+  if (!t.waitChannel) return '';
+  const listening = t.seg === 'wait' && !t.waitUnsent && !t.waitOverLimit && (t.waitChat || t.waitCheckedAt);
+  const checked = t.waitCheckedAt > 0 ? new Date(t.waitCheckedAt * 1000) : null;
+  const checkedLabel = checked && Number.isFinite(checked.getTime())
+    ? `（${String(checked.getHours()).padStart(2, '0')}:${String(checked.getMinutes()).padStart(2, '0')} 已查）`
+    : '';
+  const detail = listening
+    ? `盯：${esc(t.waitChannel)} · <b>${esc(t.waitChat || t.waitPerson)}</b>${checkedLabel}`
+    : `${t.waitUnsent ? '待发出' : '等待'}：<b>${esc(t.waitPerson)}</b>（${esc(t.waitChannel)}）`;
+  return `<div class="drawer-info"><span>${detail}${t.waitSummary && t.waitSummary !== t.waitChat ? ` · ${esc(t.waitSummary)}` : ''}${t.waitOverLimit ? ' · 已超 30 天监听上限，请决定结束或重跟' : ''}</span></div>`;
+}
+
 function renderDrawer(t){
   if (t.historyRow) {
     const open = renderOpenButton(t);
@@ -2550,7 +2583,8 @@ function renderDrawer(t){
 
   const actions = `<div class="task-actions">${renderTaskButtons(t)}</div>`;
   return `<div class="task-drawer">
-    ${t.waitChannel ? `<div class="drawer-info"><span>${t.waitUnsent ? '待发出' : '等待'}：<b>${esc(t.waitPerson)}</b>（${esc(t.waitChannel)}）${t.waitSummary ? ` · ${esc(t.waitSummary)}` : ''}${t.waitOverLimit ? ' · 已超 30 天监听上限，请决定结束或重跟' : ''}</span></div>` : ''}
+    ${renderWaitInfo(t)}
+    ${renderWaitBinding(t)}
     ${infoParts.length ? `<div class="drawer-info">${infoParts.join('<span class="drawer-sep">·</span>')}</div>` : ''}
     ${customDueTaskId === t.id ? `<div class="custom-input-row">
       <input id="due-in-${esc(t.id)}" class="zm-field" value="${esc(t.due || '')}" placeholder="如12-25 18:00" onkeydown="onDueKeydown(event,'${esc(t.id)}')">
@@ -2676,6 +2710,7 @@ function renderTaskItem(t){
         </div>
         <div class="task-right-badges">
           ${urgentEl}
+          ${t.waitUnbound ? '<span class="zm-tag warn">未绑监听</span>' : ''}
           ${!t.tabClosed && !(t.seg === 'closing' && isReading) ? renderCtxChipBtn(t, 'row') : ''}
           <button type="button" ${opening ? 'disabled' : ''} class="task-exp-btn ${isExp ? 'open' : ''}" onclick="event.stopPropagation();toggleDrawer(this.closest('[data-id]').dataset.id)" aria-label="展开操作" aria-expanded="${isExp}">${I.chev}</button>
         </div>
@@ -3305,23 +3340,64 @@ window.doMoveWait = async id => {
       toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '移入「等别人」失败，请重试');
       return;
     }
-    if (expandedId === id) expandedId = null;
+    const binding = res.waitBind;
+    if (binding?.action === 'pick_required') expandedId = id;
+    else if (expandedId === id) expandedId = null;
     customDueTaskId = null;
     openFolds.wait = true;
     flashMoved(id);
-    const msg = res.compacted
+    let msg = res.compacted
       ? '已移入「等别人」并压缩，压完自动收标签'
       : res.closedTab
         ? '已移入「等别人」· 标签已收起'
         : res.closeAttempted
           ? '已移入「等别人」（标签未能自动关）'
           : '已移入「等别人」';
+    if (binding?.action === 'already_replied') {
+      toast(`对方已回复（${binding.chat}），${binding.delivered ? '已交回会话处理' : '已入队交回会话处理'}`);
+      return;
+    }
+    if (binding?.action === 'pick_required') {
+      msg = '已移入「等别人」· 请点选要盯的聊天';
+    } else if (binding?.ok && binding.chat) {
+      msg = `已移入「等别人」· 正在盯 ${binding.chat}`;
+    }
     toast(msg, { label: '撤销', onClick: () => doPullBack(id, false) });
   } finally {
     busyIds.delete(id);
     render();
   }
 };
+window.doLoadWaitCandidates = async id => {
+  if (busyIds.has(id)) return;
+  busyIds.add(id);
+  render();
+  try {
+    const res = await req('zhixu.load_wait_candidates', { id }).catch(() => null);
+    if (!res?.ok || !res.accessible) toast(res?.message || '最近聊天暂不可读，请重试');
+    else if (!res.candidates?.length) toast('近 6 小时没有可选聊天');
+  } finally {
+    busyIds.delete(id);
+    render();
+  }
+};
+
+window.doBindWaitChat = async (id, chatId) => {
+  if (busyIds.has(id)) return;
+  const task = (board.tasks || []).find(t => t.id === id);
+  busyIds.add(id);
+  render();
+  try {
+    const res = await req('zhixu.bind_wait_chat', {
+      id, chatId, nativeId: task?.nativeId, title: task?.title, ws: task?.ws,
+    }).catch(() => null);
+    toast(res?.message || '未确认绑定结果，请刷新后核对');
+  } finally {
+    busyIds.delete(id);
+    render();
+  }
+};
+
 window.doPullBack = async (id, clearWait) => {
   if (busyIds.has(id)) return;
   const t = (board.tasks || []).find(x => x.id === id);
