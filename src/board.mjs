@@ -3320,6 +3320,10 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     if (providerTitle && providerTitle !== row.title) row.providerTitle = providerTitle;
   }
 
+  for (const task of tasks) {
+    task.notifyOnReady = Boolean(user?.notify_on_ready?.[task.id]);
+  }
+
   const archivedSessions = Array.from(archivedByKey.values())
     .sort((a, b) => b.archivedAt - a.archivedAt)
     .slice(0, HISTORY_BROWSE_LIMIT);
@@ -3597,6 +3601,22 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
     return { ok: true, pinned };
   }
 
+  if (action === 'toggle_ready_notify') {
+    if (!key || Object.hasOwn(Object.prototype, key) || key === 'prototype') return { ok: false };
+    const notifyOnReady = withUserLock(paths, (u) => {
+      const current = u.notify_on_ready;
+      const watched = current && typeof current === 'object' && !Array.isArray(current)
+        ? current : (u.notify_on_ready = {});
+      if (watched[key]) {
+        delete watched[key];
+        return false;
+      }
+      watched[key] = true;
+      return true;
+    });
+    return { ok: true, notifyOnReady };
+  }
+
   if (action === 'defer') {
     const label = String(data.untilLabel || '有空再说');
     const untilTs = computeUntil(label, nowSec);
@@ -3710,7 +3730,7 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
         ...(prevDue ? { savedDue: prevDue } : {}),
         ...wm,
       };
-      for (const field of ['放一放', '转等别人回', '截止', 'Orca置顶', '捞回']) {
+      for (const field of ['放一放', '转等别人回', '截止', 'Orca置顶', '捞回', 'notify_on_ready']) {
         if (u[field] && typeof u[field] === 'object') delete u[field][key];
       }
       const override = u['覆盖']?.[key];

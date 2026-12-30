@@ -36,6 +36,7 @@ import {
   withUserLock,
 } from './board.mjs';
 import { createOrcaDbPaths, extractSessionHintsFromHtmlUrl, extractSessionIdFromTabId, OrcaNativeStore, partitionStructuredChatsByOpenTabs } from './orca_store.mjs';
+import { createReadyNotifyTracker, normalizeReadyNotifyMode } from './ready_notify.mjs';
 import { LIVE_PHASE } from './state_machine.mjs';
 import { createHtmlTabAutoCloser } from './html_tab_cleanup.mjs';
 import { defaultFocusSocketPath, startFocusBridge } from './focus_bridge.mjs';
@@ -185,6 +186,16 @@ export async function readIntegrationSettings(orca) {
     enableLocalFocusBridge: values?.enableLocalFocusBridge === true,
     enableLegacyLocalIntegration: values?.enableLegacyLocalIntegration === true,
   };
+}
+
+async function readReadyNotifyMode(orca) {
+  try {
+    const settings = orca.settings;
+    const values = typeof settings?.getAll === 'function' ? await settings.getAll() : await settings?.get?.();
+    return normalizeReadyNotifyMode(values?.readyNotifyMode);
+  } catch {
+    return normalizeReadyNotifyMode();
+  }
 }
 
 function sleep(ms) {
@@ -757,7 +768,7 @@ export function snapshotSignature(snap) {
     alerts: snap.alerts,
     tasks: (snap.tasks || []).map((t) => [
       t.id, t.title, t.providerTitle || '', t.seg, t.phase, t.phaseReason, t.pendingCardKind, t.pendingCardCount, t.activeWorkerCount || 0,
-      t.pinned, t.star, t.zap, t.due, t.next, t.eta,
+      t.pinned, t.notifyOnReady, t.star, t.zap, t.due, t.next, t.eta,
       t.seg === 'closing' ? Boolean(t.seen) : false,
       t.compacted, t.waitChat, t.waitCheckedAt, t.waitWatchIssue, t.waitUnbound, t.waitBindCandidates,
       Boolean(t.aiSlow), Boolean(t.unverifiedReply), Boolean(t.hasNewReply),
@@ -1568,6 +1579,8 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   let postClearProtectedMe = null;
   let integrationSettings = await readIntegrationSettings(orca);
   let integrationGen = 0;
+  let readyNotifyMode = await readReadyNotifyMode(orca);
+  const readyNotifyTracker = createReadyNotifyTracker();
   let focusBridgeHandle;
   let paths = createPaths(os.homedir(), process.env, integrationSettings);
   const manifest = readJson(path.join(PLUGIN_DIR, 'orca-plugin.json'), {});
@@ -2319,7 +2332,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
           }));
         }
       }
-      await syncStatusBarAndNotify(snap);
+      await syncStatusBarAndNotify(snap, gen);
     }
     return snap;
   }
@@ -2369,6 +2382,14 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   async function syncStatusBarAndNotify(snap, gen = integrationGen) {
+    if (!integrationIsCurrent(gen)) return;
+    if (snap === lastSnapshot) {
+      const notices = readyNotifyTracker.collect(snap, { mode: readyNotifyMode });
+      for (const { title, body } of notices) {
+        if (!integrationIsCurrent(gen) || readyNotifyMode === 'off') break;
+        await orca.host.call('notifications.show', { title, body }).catch(() => {});
+      }
+    }
     const updateIfCurrent = payload => integrationIsCurrent(gen) && updateStatusBarIfChanged(payload);
     const tasks = snap.tasks || [];
     const me = tasks.filter((t) => t.seg === 'me');
@@ -4053,7 +4074,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     return { ok: res.ok };
   });
 
-  const directActions = ['toggle_star', 'toggle_pin', 'set_due', 'mark_seen', 'unmark_seen', 'delete_idea', 'hide_meeting', 'unhide_meeting', 'restore_meetings'];
+  const directActions = ['toggle_star', 'toggle_pin', 'toggle_ready_notify', 'set_due', 'mark_seen', 'unmark_seen', 'delete_idea', 'hide_meeting', 'unhide_meeting', 'restore_meetings'];
   for (const act of directActions) {
     handlePanel(`zhixu.${act}`, async (input = {}) => {
       const wm = input.id ? (input.watermark || findTaskWatermark(input.id)) : null;
@@ -4408,6 +4429,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     stopFocusBridge();
     if (legacyChanged) {
       integrationGen += 1;
+      readyNotifyTracker.reset();
       stopWechatShadow();
       stopFileWatchers();
       paths = createPaths(os.homedir(), process.env, next);
@@ -4434,12 +4456,13 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     orca.storage?.onDidChange?.(change => { void updates.syncSeen(change); }),
     orca.settings?.onDidChange?.(({ key } = {}) => {
       settingsWrite = settingsWrite.then(async () => {
+        if (!key || key === 'readyNotifyMode') readyNotifyMode = await readReadyNotifyMode(orca);
         if (!key || key === 'enableLocalFocusBridge' || key === 'enableLegacyLocalIntegration') {
           await applyIntegrationSettings();
         }
         if (disposed) return;
         const keys = await storedSettings;
-        if ((manifest.contributes?.settings || []).some(setting => setting.type === 'string' && setting.key === key)) {
+        if (key !== 'readyNotifyMode' && (manifest.contributes?.settings || []).some(setting => setting.type === 'string' && setting.key === key)) {
           keys.add(key);
           try { await orca.storage?.set?.(settingsKey, [...keys]); } catch {}
         }

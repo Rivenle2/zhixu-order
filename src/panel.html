@@ -897,6 +897,8 @@ const I = {
   keptGroup: '<svg class="ico xs group-icon" style="color:var(--muted)" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="17" rx="2.5"/><path d="M2.5 8.5h19M8 14l2.8 2.8 5.4-5.3"/></svg>',
   dot: '<svg class="status-dot" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4"/></svg>',
   pinSolid: '<svg class="ico xs solid" style="color:var(--accent-text)" viewBox="0 0 24 24"><path d="M8.2 3.4A1.4 1.4 0 0 1 9.6 2h4.8a1.4 1.4 0 0 1 1.4 1.4c0 .7-.4 1.2-1 1.4l.6 5.1c1.6.5 2.7 1.8 3 3.4.1.6-.4 1.2-1 1.2H13v6.5a1 1 0 0 1-2 0v-6.5H6.6c-.6 0-1.1-.6-1-1.2.3-1.6 1.4-2.9 3-3.4l.6-5.1c-.6-.2-1-.7-1-1.4Z"/></svg>',
+  bellLine: '<svg class="ico xs" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 7v2h16v-2s-2-1-2-7Z"/><path d="M10 21h4"/></svg>',
+  bellSolid: '<svg class="ico xs solid" style="color:var(--accent-text)" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 7v2h16v-2s-2-1-2-7ZM9 19h6a3 3 0 0 1-6 0Z"/></svg>',
   pinLine: '<svg class="ico xs" viewBox="0 0 24 24"><path d="M9 3h6l-.7 6.5c1.5.6 2.5 1.9 2.7 3.5H7c.2-1.6 1.2-2.9 2.7-3.5L9 3Z"/><line x1="12" y1="13" x2="12" y2="21"/></svg>',
   zapSolid: '<svg class="ico xs solid" style="color:var(--warn)" viewBox="0 0 24 24"><path d="M13.2 2.2a.8.8 0 0 0-1.4-.4L4.4 12.6a.8.8 0 0 0 .7 1.3h5.4l-1.2 7.9a.8.8 0 0 0 1.4.6l8.9-11.2a.8.8 0 0 0-.6-1.3h-5.8z"/></svg>',
   starSolid: '<svg class="ico xs solid" style="color:var(--warn)" viewBox="0 0 24 24"><path d="M12 2.4l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.2l-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.9z"/></svg>',
@@ -2636,7 +2638,7 @@ function renderAiItem(t){
     <div class="compact-row" onclick="doFocus('${esc(t.id)}')" oncontextmenu="openContextMenu(event,'${esc(t.id)}')">
       <div class="compact-l">
         <span class="zm-dot ok">${I.dot}</span>
-        ${t.pinned ? `<span title="已置顶">${I.pinSolid}</span>` : ''}
+        ${t.pinned || t.notifyOnReady ? `<span class="task-icons">${t.pinned ? `<span title="已置顶">${I.pinSolid}</span>` : ''}${t.notifyOnReady ? renderReadyNotifyIcon() : ''}</span>` : ''}
         <span class="compact-title">${esc(t.title)}</span>
       </div>
       <div class="compact-r">
@@ -2687,6 +2689,10 @@ function renderOpenButton(t){
     onclick="event.stopPropagation();${action}">${icon}${label}</button>`;
 }
 
+function renderReadyNotifyIcon(){
+  return `<span title="已设做完提醒">${I.bellSolid}</span>`;
+}
+
 function renderTaskItem(t){
   if (t.isBlank && !t.tabClosed) return renderBlankItem(t);
   const isExp = expandedId === t.id;
@@ -2697,6 +2703,7 @@ function renderTaskItem(t){
   const shortWs = t.ws.includes('/') ? t.ws.split('/').pop() : t.ws;
   const icons = [
     t.pinned ? `<span title="已置顶">${I.pinSolid}</span>` : '',
+    t.notifyOnReady ? renderReadyNotifyIcon() : '',
     t.zap ? `<span title="AI 卡住等待处理">${I.zapSolid}</span>` : '',
     t.star ? `<span title="AI 判定今日重点">${I.starSolid}</span>` : ''
   ].filter(Boolean).join('');
@@ -2755,6 +2762,11 @@ function renderTaskItem(t){
   </div>`;
 }
 
+function showPinInTaskButtons(t){
+  const hasThreeActions = ['me', 'glance', 'unknown'].includes(t.seg) && !t.waitUnsent;
+  return t.seg === 'ai' || (!t.tabClosed && !hasThreeActions);
+}
+
 function renderTaskButtons(t){
   const btns = [];
   const deferOpen = openMenu && openMenu.id === t.id && openMenu.kind === 'defer';
@@ -2786,8 +2798,11 @@ function renderTaskButtons(t){
     btns.push(`<button type="button" class="zm-btn sm" onclick="doPullBack('${esc(t.id)}',false)">${I.undo}移回待处理</button>`);
   } else if (t.seg === 'ai') {
     btns.push(`<button type="button" class="zm-btn sm${reopenBtn ? '' : ' pri'}" title="仅调整分组到待我处理，不中止后台运行" onclick="doPullBack('${esc(t.id)}',false)">${I.undo}移回待处理</button>`);
+    if (!reopenBtn) {
+      btns.push(`<button type="button" class="zm-btn sm ${t.notifyOnReady ? 'pin-film-on' : ''}" aria-pressed="${Boolean(t.notifyOnReady)}" onclick="doToggleReadyNotify('${esc(t.id)}')">${t.notifyOnReady ? I.bellSolid : I.bellLine}${t.notifyOnReady ? '已设提醒' : '做完提醒'}</button>`);
+    }
   }
-  if (!t.tabClosed || t.seg === 'ai') btns.push(pinBtn);
+  if (showPinInTaskButtons(t)) btns.push(pinBtn);
   btns.push(moreBtn);
   return btns.join('');
 }
@@ -2844,9 +2859,11 @@ function buildPortalMenuHtml(menuState){
   }
 
   const pinItem = `<button type="button" class="pop-item" role="menuitem" onclick="doTogglePin('${eid}')"><span class="left">${t.pinned ? I.pinSolid : I.pinLine}${t.pinned ? '取消置顶' : '置顶到最前'}</span></button>`;
+  const readyNotifyItem = `<button type="button" class="pop-item" role="menuitem" onclick="doToggleReadyNotify('${eid}')"><span class="left">${t.notifyOnReady ? I.bellSolid : I.bellLine}${t.notifyOnReady ? '取消做完提醒' : '做完提醒'}</span></button>`;
   if (menuState.kind === 'more') {
     const items = [];
-    if (t.tabClosed && t.seg !== 'ai') items.push(pinItem);
+    if (!showPinInTaskButtons(t)) items.push(pinItem);
+    if (t.seg !== 'ai' || renderOpenButton(t)) items.push(readyNotifyItem);
     if (t.tabClosed && !t.waitUnsent && ['me', 'glance', 'unknown'].includes(t.seg)) {
       items.push(`<button type="button" class="pop-item" role="menuitem" onclick="doMoveWait('${eid}')"><span class="left">${I.userClock}移入等别人</span></button>`);
     }
@@ -2904,6 +2921,7 @@ function buildPortalMenuHtml(menuState){
   }
   rows.push('<div class="pop-sep"></div>');
   rows.push(pinItem);
+  rows.push(readyNotifyItem);
   rows.push(dueItem);
   return `<div class="pop-menu" role="menu">${rows.join('')}</div>`;
 }
@@ -3286,6 +3304,12 @@ window.doTogglePin = async id => {
   const res = await req('zhixu.toggle_pin', { id }).catch(() => null);
   if (!res || res.ok === false) return toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '操作失败，请重试');
   toast(res?.pinned ? '已置顶此会话到最前' : '已取消置顶');
+};
+window.doToggleReadyNotify = async id => {
+  closePopMenu();
+  const res = await req('zhixu.toggle_ready_notify', { id }).catch(() => null);
+  if (!res?.ok) return toast(res?.message || '操作失败，请重试');
+  toast(res.notifyOnReady ? '已设做完提醒' : '已取消做完提醒');
 };
 window.doDefer = async (id, untilLabel) => {
   if (busyIds.has(id)) return;
