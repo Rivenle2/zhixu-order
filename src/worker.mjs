@@ -23,7 +23,9 @@ import {
   inferIdeaFolder,
   isBlankUntitledSession,
   isSelfWriteEcho,
+  isOpenWechatWait,
   isUnsentWait,
+  isWechatWait,
   loadOpenWaits,
   loadWorkspaceProfile,
   mutateUserAction,
@@ -435,21 +437,23 @@ export async function searchHistoryPage(input, context, previous = null) {
   };
 }
 
-async function resolveWaitsForSession(paths, key, nativeId = '') {
-  const waits = loadOpenWaits(paths.waitingLedgerPath);
-  const aliases = new Set([
-    ...waitSessionAliases(key),
-    ...(nativeId ? waitSessionAliases(nativeId) : []),
-  ]);
+function waitsForSession(paths, key, nativeId) {
+  const aliases = new Set([...waitSessionAliases(key), ...waitSessionAliases(nativeId)]);
+  return loadOpenWaits(paths.waitingLedgerPath).filter(wait =>
+    waitSessionAliases(wait.session_id || wait.session_key).some(alias => aliases.has(alias)));
+}
+
+async function resolveWaitsForSession(paths, key, nativeId, { excludeWechat = false } = {}) {
+  return resolveWaits(paths, waitsForSession(paths, key, nativeId).filter(wait => !excludeWechat || !isWechatWait(wait)));
+}
+
+async function resolveWaits(paths, waits) {
   let count = 0;
-  for (const w of waits) {
-    const sk = String(w.session_id || w.session_key || '');
-    if (aliases.has(sk) || waitSessionAliases(sk).some((a) => aliases.has(a))) {
-      const wid = String(w.wait_id || w.id || '');
-      if (wid && fs.existsSync(paths.waitingLedgerTool)) {
-        const result = await execFileAsync(PYTHON_BIN, [paths.waitingLedgerTool, 'resolve', wid], { timeout: 10000 });
-        if (result.ok) count += 1;
-      }
+  for (const wait of waits) {
+    const wid = String(wait.wait_id || wait.id || '');
+    if (wid && fs.existsSync(paths.waitingLedgerTool)) {
+      const result = await execFileAsync(PYTHON_BIN, [paths.waitingLedgerTool, 'resolve', wid], { timeout: 10000 });
+      if (result.ok) count += 1;
     }
   }
   return count;
@@ -759,11 +763,12 @@ export function snapshotSignature(snap) {
     linkedHtmlArchived: Boolean(snap.linkedHtmlSession?.archived),
     degraded: Boolean(snap.sourceHealth?.degraded),
     degradedReason: snap.sourceHealth?.reason || '',
+    alerts: snap.alerts,
     tasks: (snap.tasks || []).map((t) => [
       t.id, t.title, t.providerTitle || '', t.seg, t.phase, t.phaseReason, t.pendingCardKind, t.pendingCardCount, t.activeWorkerCount || 0,
       t.pinned, t.star, t.zap, t.due, t.next, t.eta,
       t.seg === 'closing' ? Boolean(t.seen) : false,
-      t.compacted, t.waitChat, t.waitCheckedAt, t.waitUnbound, t.waitBindCandidates,
+      t.compacted, t.waitChat, t.waitCheckedAt, t.waitWatchIssue, t.waitUnbound, t.waitBindCandidates,
       Boolean(t.aiSlow), Boolean(t.unverifiedReply), Boolean(t.hasNewReply),
       // 仅对当前焦点会话保留精确 ctxK，非焦点会话按 10k 分桶避免后台工具调用引发整栏抖动
       t.isExactTab ? t.ctxK : Math.floor((t.ctxK || 0) / 10),
@@ -1591,6 +1596,69 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   let pendingForcePost = false;
   let lastSnapshot = null;
   const waitBindCandidates = new Map();
+  const wechatOperations = new Map();
+
+  function queueWechatOperation(key, run) {
+    const previous = wechatOperations.get(key);
+    const pending = previous ? previous.then(run, run) : Promise.resolve().then(run);
+    wechatOperations.set(key, pending);
+    const release = () => { if (wechatOperations.get(key) === pending) wechatOperations.delete(key); };
+    void pending.then(release, release);
+    return pending;
+  }
+
+  function stopWechatWatch(key, nativeId, reason, { legacyResolve = false } = {}) {
+    const stoppable = wait => isWechatWait(wait) && wait.expired_reason !== 'timeout_24h';
+    if (!key || (!wechatOperations.has(key) && !waitsForSession(paths, key, nativeId).some(stoppable))) return false;
+
+    void queueWechatOperation(key, async () => {
+      const waits = waitsForSession(paths, key, nativeId).filter(stoppable);
+      if (!waits.length) return;
+      // The tool accepts the bare and prefixed Orca ID. Pass the ledger ID as
+      // well for waits registered under a different native session ID.
+      const canonical = id => String(id).replace(/^orca_/, '');
+      const sessions = new Set();
+      for (const wait of waits) {
+        const session = String(wait.session_id || wait.session_key);
+        sessions.add(canonical(session) === canonical(key) ? key : session);
+      }
+      let failure = '';
+      for (const session of sessions) {
+        const tool = paths.replyWatchTool;
+        if (!tool || !fs.existsSync(tool)) {
+          failure = 'tool_missing';
+          break;
+        }
+        const result = await execFileAsync(PYTHON_BIN, ['-B', tool, 'stop-session', '--session', session, '--reason', reason],
+          { timeout: 20_000 });
+        let rejected = false;
+        try { rejected = JSON.parse(result.stdout)?.ok === false; } catch {}
+        if (!result.ok || rejected) {
+          failure = /invalid choice/.test(result.stderr) ? 'unsupported_command' : 'stop_failed';
+          break;
+        }
+      }
+      if (legacyResolve && ['tool_missing', 'unsupported_command'].includes(failure)) {
+        await resolveWaits(paths, waits);
+      }
+      const waitId = wait => String(wait.wait_id || wait.id);
+      const open = loadOpenWaits(paths.waitingLedgerPath).filter(isWechatWait);
+      const openIds = new Set(open.map(waitId));
+      const attemptedIds = new Set(waits.map(waitId));
+      const remaining = [...attemptedIds].filter(id => openIds.has(id));
+      if (remaining.length && !failure) failure = 'wait_still_open';
+      const prior = readJson(paths.replyWatchStopPath, null)?.failedWaitIds;
+      const failedWaitIds = (Array.isArray(prior) ? prior : [])
+        .filter(id => openIds.has(id) && !attemptedIds.has(id));
+      atomicWriteJson(paths.replyWatchStopPath, {
+        at: Date.now() / 1000, session: key, reason, ok: !failure, failure,
+        failedWaitIds: [...failedWaitIds, ...remaining],
+      });
+      if (failure) orca.log?.(`zhixu-order wechat stop: ${failure}`);
+      scheduleDebouncedRefresh('wechat_stop', 0);
+    }).catch(() => orca.log?.('zhixu-order wechat stop: status_write_failed'));
+    return true;
+  }
   let lastDisplaySnapshot = null;
   let lastSignature = '';
   let lastFocusedContext = null;
@@ -2022,7 +2090,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           closedTab: true,
           by: 'orca-tab-close',
         });
-        await resolveWaitsForSession(paths, item.id, item.nativeId);
+        stopWechatWatch(item.id, item.nativeId, 'completed', { legacyResolve: true });
+        await resolveWaitsForSession(paths, item.id, item.nativeId, { excludeWechat: true });
         orca.log?.(`zhixu-order auto-settled manually closed tab: ${item.id} (${item.title})`);
       }
     }
@@ -2428,7 +2497,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       },
       {
         dir: path.dirname(paths.replyWatchStatePath),
-        files: new Set([path.basename(paths.replyWatchStatePath)]),
+        files: new Set([path.basename(paths.replyWatchStatePath), path.basename(paths.replyWatchHealthPath)]),
         delayMs: 180,
       },
       ...(paths.candidateFile ? [{
@@ -3065,6 +3134,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       watermark: wm,
     }, markedAt);
 
+    if (action === 'defer' && r.ok) stopWechatWatch(key, nativeId, 'removed_from_wait');
+
     const canAutoClose = Boolean(title && !compacted && !alreadyClosed && sid && !sid.startsWith('term-'));
     let closedTab = alreadyClosed;
     if (canAutoClose) {
@@ -3103,7 +3174,11 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     }
     let waitBind;
     if (action === 'move_wait' && paths.replyWatchTool) {
-      waitBind = await startWatchingMovedWait(paths, key, nativeId, { title, ws });
+      waitBind = await queueWechatOperation(key, () => {
+        const current = readJson(paths.userFile, null)?.['转等别人回']?.[key];
+        if (current?.at !== markedAt) return null;
+        return startWatchingMovedWait(paths, key, nativeId, { title, ws });
+      });
       if (waitBind?.ok) waitBindCandidates.delete(key);
       if (waitBind?.action === 'pick_required' && waitBind.candidates.length && findUnboundWait(key)) {
         waitBindCandidates.set(key, {
@@ -3141,9 +3216,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const chatId = String(input.chatId || '').trim();
     const task = findUnboundWait(id);
     if (!task || !chatId) return { ok: false, message: '该会话当前没有可补绑的等待' };
-    const result = await startWatchingMovedWait(paths, id, task.nativeId || input.nativeId, {
+    const result = await queueWechatOperation(id, () => startWatchingMovedWait(paths, id, task.nativeId || input.nativeId, {
       title: task.title || input.title, ws: task.ws || input.ws, chatId,
-    });
+    }));
     if (!result?.ok) return { ...result, ok: false, message: '未能绑定监听，请重试' };
     waitBindCandidates.delete(id);
     await requestRefresh('bind_wait_chat', true);
@@ -3330,11 +3405,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
       const r = mutateUserAction(paths, 'pull_back', wm ? { ...input, watermark: wm } : input);
       if (r?.ok && sid) ownClosedSids.delete(sid);
+      const nativeId = String(input.nativeId || task?.nativeId || '');
+      const waitStopRequested = r.ok && stopWechatWatch(key, nativeId, 'removed_from_wait', { legacyResolve: input.clearWait });
       const clearedWaits = input.clearWait && key
-        ? await resolveWaitsForSession(paths, key, String(input.nativeId || task?.nativeId || ''))
+        ? await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true })
         : 0;
       await requestRefresh('pull_back', true);
-      return { ...r, reopened: false, tabStillClosed, clearedWaits };
+      return { ...r, reopened: false, tabStillClosed, clearedWaits, ...(waitStopRequested ? { waitStopRequested } : {}) };
     } catch (err) {
       if (err?.code === 'user_lock_busy') return userLockBusyResponse();
       throw err;
@@ -3414,7 +3491,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         if (err?.code === 'user_lock_busy') return userLockBusyResponse();
         throw err;
       }
-      const clearedWaits = await resolveWaitsForSession(paths, key, nativeId);
+      stopWechatWatch(key, nativeId, 'completed', { legacyResolve: true });
+      const clearedWaits = await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true });
       cachedSearchAt = 0;
       if (shouldAdvance && verifiedExactClose && !alreadyClosed && closedTab) {
         await refreshFreshSnapshot('settle_archive');
@@ -4232,6 +4310,24 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     execFileAsync,
   }));
 
+  let shadowInFlight = false;
+  function tickWechatShadow(runShadow = true) {
+    const openWechatWaits = loadOpenWaits(paths.waitingLedgerPath).filter(isOpenWechatWait).length;
+    try {
+      atomicWriteJson(paths.replyWatchHeartbeatPath, { at: Date.now() / 1000, pid: process.pid, openWechatWaits });
+    } catch {
+      orca.log?.('zhixu-order wechat heartbeat: write_failed');
+    }
+    const tool = paths.replyWatchTool;
+    if (!runShadow || !openWechatWaits || shadowInFlight || !tool || !fs.existsSync(tool)) return;
+    shadowInFlight = true;
+    void execFileAsync(PYTHON_BIN, ['-B', tool, 'shadow-run', '--if-due'], { timeout: 20_000 })
+      .catch(() => {})
+      .finally(() => { shadowInFlight = false; });
+  }
+  tickWechatShadow(false);
+  const wechatShadowTimer = setInterval(tickWechatShadow, 15_000);
+
   setupFileWatchers();
   void requestRefresh('init', true);
   const liveFocusTimer = setInterval(() => void pollLiveFocus(), LIVE_FOCUS_POLL_MS);
@@ -4260,6 +4356,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (debounceTimer) clearTimeout(debounceTimer);
       clearTimeout(replyWatchInitTimer);
       clearInterval(replyWatchInterval);
+      clearInterval(wechatShadowTimer);
       for (const w of fsWatchers) {
         try { w.close(); } catch {}
       }

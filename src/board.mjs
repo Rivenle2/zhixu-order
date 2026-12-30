@@ -126,6 +126,7 @@ export function createPaths(homeDir = os.homedir(), env = process.env) {
     const value = env[envKey] ?? profile.localTools?.[key];
     return typeof value === 'string' && value.trim() ? path.resolve(homeDir, value.trim()) : '';
   };
+  const replyWatchDir = env.REPLY_WATCH_STATE || path.join(homeDir, '.claude', 'state', 'reply_watch');
   return {
     homeDir,
     attDir,
@@ -146,7 +147,10 @@ export function createPaths(homeDir = os.homedir(), env = process.env) {
     calLanding: localTool('calLanding', 'ZHIXU_CAL_LANDING'),
     waitingLedgerPath: env.WAITING_LEDGER_PATH || path.join(homeDir, '.claude', 'state', 'waiting_ledger.jsonl'),
     waitingLedgerTool: localTool('waitingLedgerTool', 'ZHIXU_WAITING_LEDGER_TOOL'),
-    replyWatchStatePath: path.join(env.REPLY_WATCH_STATE || path.join(homeDir, '.claude', 'state', 'reply_watch'), 'waits.json'),
+    replyWatchStatePath: path.join(replyWatchDir, 'waits.json'),
+    replyWatchHealthPath: path.join(replyWatchDir, 'shadow_health.json'),
+    replyWatchHeartbeatPath: path.join(replyWatchDir, 'plugin_heartbeat.json'),
+    replyWatchStopPath: path.join(replyWatchDir, 'plugin_stop_status.json'),
     replyWatchTool: localTool('replyWatchTool', 'ZHIXU_REPLY_WATCH_TOOL'),
     devDir: path.join(homeDir, 'dev'),
     meetingsEntry: localTool('meetingsEntry', 'ZHIXU_MEETINGS_ENTRY'),
@@ -166,11 +170,43 @@ function loadWaitWatchState(filePath) {
   return readJson(filePath, {}) || {};
 }
 
-function waitWatchFields(wait, watchState, waitUnbound = false) {
-  const checked = watchState[wait?.wait_id]?.checked;
+const WECHAT_STALE_SEC = 180;
+
+const realReadTime = (value, now) => Number.isFinite(value) && value > 0 && value <= now ? value : 0;
+
+export function isWechatWait(wait) {
+  return ['wechat', '微信'].includes(String(wait?.channel || '').trim().toLowerCase());
+}
+
+export function isOpenWechatWait(wait) {
+  return isWechatWait(wait) && (!wait.status || String(wait.status).toLowerCase() === 'open');
+}
+
+function readWechatHealth(openWaits, watchState, health, now) {
+  const waits = openWaits.filter(isOpenWechatWait);
+  const globalOkAt = realReadTime(health?.last_real_ok_at, now)
+    || realReadTime(watchState.last_real_ok_at ?? watchState._last_real_ok_at, now);
+  const checkedAt = wait => realReadTime(watchState[wait?.wait_id || wait?.id]?.last_real_ok_at, now) || globalOkAt;
+  const times = waits.map(checkedAt);
+  const oldestOkAt = times.length ? times.reduce((oldest, at) => Math.min(oldest, at)) : 0;
+  const latestOkAt = times.reduce((latest, at) => Math.max(latest, at), globalOkAt);
+  let issue = '';
+  if (waits.length) {
+    if (Number(health?.gap_count) > 0) issue = '微信监听异常：检测到消息缺口';
+    else if (health?.last_error) issue = '微信监听异常：最近一次核查失败';
+    else if (oldestOkAt && now - oldestOkAt > WECHAT_STALE_SEC) issue = '微信监听异常：已超 3 分钟未读通';
+    else if (!oldestOkAt) issue = '微信监听异常：尚无成功核查记录';
+  }
+  return { checkedAt, latestOkAt, issue, nextStaleAt: !issue && oldestOkAt ? oldestOkAt + WECHAT_STALE_SEC : 0 };
+}
+
+function waitWatchFields(wait, watchState, wechatHealth, waitUnbound = false) {
+  const wechat = isWechatWait(wait);
+  const checked = wechat ? wechatHealth.checkedAt(wait) : watchState[wait?.wait_id]?.checked;
   return {
     waitChat: typeof wait?.chat === 'string' ? wait.chat.trim() : '',
     waitCheckedAt: Number.isFinite(checked) && checked > 0 ? checked : 0,
+    ...(wechat && wechatHealth.issue ? { waitWatchIssue: wechatHealth.issue } : {}),
     waitUnbound,
   };
 }
@@ -1534,6 +1570,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
 
   const watchState = loadWaitWatchState(paths.replyWatchStatePath);
   const openWaits = loadOpenWaits(paths.waitingLedgerPath);
+  const wechatHealth = readWechatHealth(openWaits, watchState, readJson(paths.replyWatchHealthPath, null), nowSec);
   const waitsByKey = new Map();
   for (const w of openWaits) {
     const sk = String(w.session_id || w.session_key || '');
@@ -2132,7 +2169,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       compacted,
       unverifiedReply,
       hasNewReply: false,
-      ...waitWatchFields(waitPick, watchState, waitUnbound),
+      ...waitWatchFields(waitPick, watchState, wechatHealth, waitUnbound),
       waitChannel,
       waitPerson,
       waitSummary,
@@ -2465,7 +2502,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       ctxMax: Math.trunc(CONTEXT_MAX_TOKENS / 1000),
       cacheLeftMin: 0,
       compacted: false,
-      ...waitWatchFields(waitPick, watchState, waitUnbound),
+      ...waitWatchFields(waitPick, watchState, wechatHealth, waitUnbound),
       waitChannel,
       waitPerson,
       waitSummary,
@@ -2694,7 +2731,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       ctxMax: Math.trunc(CONTEXT_MAX_TOKENS / 1000),
       cacheLeftMin: 0,
       compacted: false,
-      ...waitWatchFields(w0, watchState),
+      ...waitWatchFields(w0, watchState, wechatHealth),
       waitChannel,
       waitPerson,
       waitSummary,
@@ -3455,6 +3492,17 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   nextAlarmMs = Math.min(nextAlarmMs, Math.ceil((nextIdeaBoundary - nowSec) * 1000));
 
   const alerts = [];
+  if (wechatHealth.nextStaleAt) {
+    nextAlarmMs = Math.min(nextAlarmMs, Math.max(1000, Math.ceil((wechatHealth.nextStaleAt - nowSec) * 1000) + 1));
+  }
+  if (wechatHealth.issue) {
+    alerts.push({ level: 'bad', code: 'wechat_health', text: wechatHealth.issue, lastOkAt: wechatHealth.latestOkAt });
+  }
+  const stopStatus = readJson(paths.replyWatchStopPath, null);
+  const failedStops = new Set(Array.isArray(stopStatus?.failedWaitIds) ? stopStatus.failedWaitIds : []);
+  if (openWaits.some(wait => isWechatWait(wait) && failedStops.has(String(wait.wait_id || wait.id)))) {
+    alerts.push({ level: 'bad', code: 'wechat_stop_failed', text: '微信停盯未确认，请重试原操作' });
+  }
   if (sourceHealth.degraded) {
     alerts.push({
       level: 'warn',

@@ -268,6 +268,9 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
 }
 .meet-wall:hover{background:var(--fill-soft)}
 .meet-wall.urgent{border-color:color-mix(in srgb,var(--warn) 46%,transparent)}
+.meet-wall.bad{border-color:color-mix(in srgb,var(--bad) 46%,transparent)}
+.meet-wall.bad .zm-dot{min-width:0;white-space:normal;overflow-wrap:anywhere}
+.meet-wall.bad .zm-dot svg{flex:none}
 .meet-wall.live{border-color:color-mix(in srgb,var(--ok) 38%,transparent)}
 .meet-wall-l{min-width:0;flex:1;display:flex;align-items:center;gap:6px;font-size:12.5px}
 .meet-wall-t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;color:var(--ink)}
@@ -1545,8 +1548,10 @@ function renderNowSections(meList, toReviewList){
   let alertsHtml = '';
   const alerts = Array.isArray(board.alerts) ? board.alerts : [];
   for (const al of alerts) {
-    alertsHtml += `<div class="meet-wall urgent" role="status">
-      <div class="meet-wall-l"><span class="zm-dot warn">${I.dot}${esc(al.text)}</span></div>
+    const tone = al.level === 'bad' ? 'bad' : 'urgent';
+    const lastCheck = al.lastOkAt ? ` · 上次核查 ${historyTime(al.lastOkAt, true)}` : '';
+    alertsHtml += `<div class="meet-wall ${tone}" role="status">
+      <div class="meet-wall-l"><span class="zm-dot ${tone === 'bad' ? 'bad' : 'warn'}">${I.dot}<span>${esc(al.text + lastCheck)}</span></span></div>
       <button type="button" class="zm-btn xs" onclick="refreshBoard()">重试</button>
     </div>`;
   }
@@ -2544,15 +2549,16 @@ function renderWaitBinding(t) {
 
 function renderWaitInfo(t) {
   if (!t.waitChannel) return '';
-  const listening = t.seg === 'wait' && !t.waitUnsent && !t.waitOverLimit && (t.waitChat || t.waitCheckedAt);
+  const listening = t.seg === 'wait' && !t.waitWatchIssue && !t.waitUnsent && !t.waitOverLimit && (t.waitChat || t.waitCheckedAt);
   const checked = t.waitCheckedAt > 0 ? new Date(t.waitCheckedAt * 1000) : null;
   const checkedLabel = checked && Number.isFinite(checked.getTime())
-    ? `（${String(checked.getHours()).padStart(2, '0')}:${String(checked.getMinutes()).padStart(2, '0')} 已查）`
+    ? ` · 上次核查 ${historyTime(t.waitCheckedAt, true)}`
     : '';
   const detail = listening
-    ? `盯：${esc(t.waitChannel)} · <b>${esc(t.waitChat || t.waitPerson)}</b>${checkedLabel}`
+    ? `盯：${esc(t.waitChannel)} · <b>${esc(t.waitChat || t.waitPerson)}</b>`
     : `${t.waitUnsent ? '待发出' : '等待'}：<b>${esc(t.waitPerson)}</b>（${esc(t.waitChannel)}）`;
-  return `<div class="drawer-info"><span>${detail}${t.waitSummary && t.waitSummary !== t.waitChat ? ` · ${esc(t.waitSummary)}` : ''}${t.waitOverLimit ? ' · 已超 30 天监听上限，请决定结束或重跟' : ''}</span></div>`;
+  const health = t.waitWatchIssue ? ` · <span style="color:var(--bad)">${esc(t.waitWatchIssue)}</span>` : '';
+  return `<div class="drawer-info"><span>${detail}${checkedLabel}${health}${t.waitSummary && t.waitSummary !== t.waitChat ? ` · ${esc(t.waitSummary)}` : ''}${t.waitOverLimit ? ' · 已超 30 天监听上限，请决定结束或重跟' : ''}</span></div>`;
 }
 
 function renderDrawer(t){
@@ -3425,13 +3431,15 @@ window.doPullBack = async (id, clearWait) => {
     }
     if (expandedId === id) expandedId = null;
     flashMoved(id);
+    const moved = res.waitStopRequested ? '已移回待处理，正在同步停止微信监听'
+      : res.clearedWaits ? '已结束等待并移回待处理' : '已移回待处理';
     if (res.tabStillClosed && t) {
       toast(
-        clearWait ? '已结束等待并移回待处理（标签仍收起）' : '已移回待处理（标签仍收起）',
+        moved + '（标签仍收起）',
         { label: '重新打开', onClick: () => doExplicitReopen(t) },
       );
     } else {
-      toast(clearWait ? '已结束等待并移回待处理' : '已移回待处理');
+      toast(moved);
     }
   } finally {
     busyIds.delete(id);
