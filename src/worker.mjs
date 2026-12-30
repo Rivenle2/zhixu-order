@@ -2437,6 +2437,16 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     });
   }
 
+  function playStrongSound() {
+    if (process.platform !== 'darwin') return;
+    try {
+      const child = spawn('/usr/bin/afplay', ['-v', '0.45', '/System/Library/Sounds/Glass.aiff'],
+        { detached: true, stdio: 'ignore' });
+      child.on('error', () => {});
+      child.unref();
+    } catch {}
+  }
+
   async function syncStatusBarAndNotify(snap, gen = integrationGen) {
     if (!integrationIsCurrent(gen)) return;
     if (snap === lastSnapshot && !snap.sourceHealth?.degraded) {
@@ -2457,13 +2467,8 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
         }
         if (notifyConfig.mode === 'off') break;
         if (level === 'strong') readyNotifyTracker.confirmDelivery(taskId);
-        if (level !== 'normal' && notifyConfig.strongSound && process.platform === 'darwin') {
-          try {
-            const child = spawn('/usr/bin/afplay', ['-v', '0.45', '/System/Library/Sounds/Glass.aiff'],
-              { detached: true, stdio: 'ignore' });
-            child.on('error', () => {});
-            child.unref();
-          } catch {}
+        if (level !== 'normal' && notifyConfig.strongSound) {
+          playStrongSound();
         }
         recentNotifiedByTaskId.set(taskId, Date.now());
         broadcastReadyFlash(gen);
@@ -4170,6 +4175,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     const strongSound = Boolean(enabled);
     await orca.settings.set('readyNotifyStrongSound', strongSound);
     notifyConfig = { ...notifyConfig, strongSound };
+    if (strongSound) playStrongSound(); // 勾上时试响一声
     await refreshFreshSnapshot('set_strong_sound');
     return { ok: true };
   });

@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "zhixu-order",
   "name": "知序 · Zhixu Order",
-  "version": "1.4.48",
+  "version": "1.4.49",
   "icon": "assets/icon.png",
   "description": "AI 会话开多了，不用挨个翻。知序在 Orca 侧栏告诉你哪些等你处理、哪些还在跑、哪些在等别人，点一下就切过去。还能推迟会话、记灵感、搜历史聊天正文、查看上下文用量。会话记录只在本机读取，没有遥测。支持 macOS，界面为中文。 A session inbox for Orca: see which agent chats need you, which are still running and which are waiting on someone else. macOS only, Chinese UI.",
   "cover": {
@@ -191,16 +191,16 @@
         "type": "string",
         "default": "all",
         "enum": ["all", "priority", "off"],
-        "enumLabels": ["全部待我处理 · 逐条提醒", "仅重点与强提醒", "全局暂停"],
+        "enumLabels": ["全部提醒", "仅重点", "暂停提醒"],
         "title": "待我处理桌面提醒",
-        "description": "会话交回「待我处理」或被唤醒时发桌面通知（审批提问仍由 Orca 原生通知负责；单条会话可在更多或右键菜单设为强提醒或不提醒）。"
+        "description": "会话交回「待我处理」或被唤醒时发桌面通知（审批提问仍由 Orca 原生通知负责；单条会话可在更多或右键菜单设为强提醒或不提醒）。「仅重点」只提醒置顶、今日重点、优先工作区和强提醒会话；「暂停提醒」保留各会话的设置。"
       },
       {
         "key": "readyNotifyStrongSound",
         "type": "boolean",
         "default": true,
-        "title": "强提醒播放轻提示音",
-        "description": "仅在单条会话设为「强提醒」触发通知时额外播放一声系统轻提示音，普通提醒不额外出声。"
+        "title": "强提醒时播放提示音",
+        "description": "仅在单条会话设为「强提醒」触发通知时额外播放一声系统提示音，普通提醒不额外出声。"
       },
       {
         "key": "clientWorkspacePrefixes",
