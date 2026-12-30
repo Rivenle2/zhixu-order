@@ -3,9 +3,35 @@
   "execution": "trusted-worker",
   "id": "zhixu-order",
   "name": "知序 · Zhixu Order",
-  "version": "1.4.42",
+  "version": "1.4.43",
   "icon": "assets/icon.png",
-  "description": "在 Orca 侧栏集中查看会话、等待回复、截止日期和灵感。",
+  "description": "AI 会话开多了，不用挨个翻。知序在 Orca 侧栏告诉你哪些等你处理、哪些还在跑、哪些在等别人，点一下就切过去。还能推迟会话、记灵感、搜历史聊天正文、查看上下文用量。会话记录只在本机读取，没有遥测。支持 macOS，界面为中文。 A session inbox for Orca: see which agent chats need you, which are still running and which are waiting on someone else. macOS only, Chinese UI.",
+  "cover": {
+    "path": "assets/listing/cover.webp",
+    "alt": "知序侧栏把 AI 会话分成待我处理、等别人、AI 处理中三组"
+  },
+  "screenshots": [
+    {
+      "path": "assets/listing/defer.webp",
+      "alt": "在会话上点推迟，可选今晚、明早、下周一或有空再说",
+      "caption": "现在不办的先推迟，到点回到待处理"
+    },
+    {
+      "path": "assets/listing/search.webp",
+      "alt": "搜索「超时」，列出标题和聊天正文命中的历史会话",
+      "caption": "搜标题，也搜聊天正文"
+    },
+    {
+      "path": "assets/listing/context.webp",
+      "alt": "会话的上下文用量卡片，显示已用比例和压缩按钮",
+      "caption": "看上下文用量，点开就能压缩"
+    },
+    {
+      "path": "assets/listing/ideas.webp",
+      "alt": "灵感面板，上方记一条灵感，下方是可以开工的灵感清单",
+      "caption": "想到就记，有空再开会话做"
+    }
+  ],
   "author": {
     "name": "Rivenle"
   },
@@ -101,7 +127,7 @@
       },
       {
         "id": "zhixu-zap",
-        "text": "",
+        "text": "卡住提醒",
         "icon": "zap",
         "tone": "warning",
         "tooltip": "有会话卡住等待审批或答题，点击查看",
@@ -110,7 +136,7 @@
       },
       {
         "id": "zhixu-meeting",
-        "text": "",
+        "text": "会议提醒",
         "icon": "calendar",
         "tone": "warning",
         "tooltip": "即将开始的会议，点击查看日程",
@@ -119,7 +145,7 @@
       },
       {
         "id": "zhixu-current-session",
-        "text": "",
+        "text": "回到会话",
         "icon": "agent",
         "tone": "accent",
         "tooltip": "当前 HTML 对应的会话，点击切回会话标签页",
@@ -128,7 +154,7 @@
       },
       {
         "id": "zhixu-current-ctx",
-        "text": "",
+        "text": "上下文用量",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "查看当前会话上下文用量与压缩选项",
@@ -137,7 +163,7 @@
       },
       {
         "id": "zhixu-current-done",
-        "text": "",
+        "text": "完结会话",
         "icon": "check",
         "tone": "neutral",
         "tooltip": "完结当前会话并关闭标签",

@@ -1,6 +1,18 @@
 # 知序 · Zhixu Order
 
-知序把 Orca 会话、待办、等待回复、日程和灵感集中到右侧栏。点击状态栏的「知序」或按 `⌘⇧O` 打开。
+AI 会话开多了，不用挨个翻。知序在 Orca 右侧栏告诉你哪些等你处理、哪些还在跑、哪些在等别人，点一下就切过去。
+
+![知序侧栏把 AI 会话分成待我处理、等别人、AI 处理中三组](assets/listing/cover.webp)
+
+- **先办要紧的**：等你回答或批准的会话会标出来，也可以自己设截止、置顶。
+- **暂时不办就推迟**：选今晚、明早或下周一，到点回到待处理。
+- **找回以前的会话**：标题和聊天正文一起搜。
+- **看上下文用量**：点开就能压缩，不用切过去。
+- **随手记灵感**：可以设提醒，要做时直接新开会话。
+
+点击状态栏的「知序」或按 `⌘⇧O` 打开。图中为示例数据。
+
+*A session inbox for Orca: see which agent chats need you, which are still running and which are waiting on someone else. macOS only, Chinese UI.*
 
 ## 安装与更新
 
