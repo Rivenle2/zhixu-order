@@ -1,3 +1,4 @@
+import { normalizeTaskReadyNotify } from './ready_notify.mjs';
 import { isOrcaBotSession as isBotSession, isSearchNoiseSession, resolveWorkspaceForCwd, searchIgnorePatterns } from './search.mjs';
 import { normalizeWorkspacePath, sameWorkspace } from './workspace_id.mjs';
 /**
@@ -1549,6 +1550,12 @@ function linkHtmlSession(tasks, archivedByKey, browserUrl, lookup) {
     matchKind,
     url,
   };
+}
+
+function userReadyNotify(user, id) {
+  const mode = normalizeTaskReadyNotify(user?.ready_notify_mode?.[id]);
+  const legacy = user?.notify_on_ready;
+  return mode === 'default' && legacy && Object.hasOwn(legacy, id) && legacy[id] ? 'strong' : mode;
 }
 
 export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
@@ -3321,7 +3328,8 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   }
 
   for (const task of tasks) {
-    task.notifyOnReady = Boolean(user?.notify_on_ready?.[task.id]);
+    task.readyNotify = userReadyNotify(user, task.id);
+    task.notifyOnReady = task.readyNotify === 'strong';
   }
 
   const archivedSessions = Array.from(archivedByKey.values())
@@ -3601,20 +3609,23 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
     return { ok: true, pinned };
   }
 
-  if (action === 'toggle_ready_notify') {
+  if (action === 'set_ready_notify' || action === 'toggle_ready_notify') {
     if (!key || Object.hasOwn(Object.prototype, key) || key === 'prototype') return { ok: false };
-    const notifyOnReady = withUserLock(paths, (u) => {
-      const current = u.notify_on_ready;
-      const watched = current && typeof current === 'object' && !Array.isArray(current)
-        ? current : (u.notify_on_ready = {});
-      if (watched[key]) {
-        delete watched[key];
-        return false;
+    const toggle = action === 'toggle_ready_notify';
+    if (!toggle && !['default', 'strong', 'mute'].includes(data.mode)) return { ok: false };
+    const readyNotify = withUserLock(paths, u => {
+      const mode = toggle ? (userReadyNotify(u, key) === 'strong' ? 'default' : 'strong') : data.mode;
+      const modes = u.ready_notify_mode;
+      if (mode !== 'default') {
+        if (!modes || typeof modes !== 'object' || Array.isArray(modes)) u.ready_notify_mode = {};
+        u.ready_notify_mode[key] = mode;
+      } else if (modes && typeof modes === 'object') {
+        delete modes[key];
       }
-      watched[key] = true;
-      return true;
+      if (u.notify_on_ready && typeof u.notify_on_ready === 'object') delete u.notify_on_ready[key];
+      return mode;
     });
-    return { ok: true, notifyOnReady };
+    return toggle ? { ok: true, notifyOnReady: readyNotify === 'strong' } : { ok: true, readyNotify };
   }
 
   if (action === 'defer') {
@@ -3730,7 +3741,7 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
         ...(prevDue ? { savedDue: prevDue } : {}),
         ...wm,
       };
-      for (const field of ['放一放', '转等别人回', '截止', 'Orca置顶', '捞回', 'notify_on_ready']) {
+      for (const field of ['放一放', '转等别人回', '截止', 'Orca置顶', '捞回', 'ready_notify_mode', 'notify_on_ready']) {
         if (u[field] && typeof u[field] === 'object') delete u[field][key];
       }
       const override = u['覆盖']?.[key];

@@ -519,6 +519,37 @@ mark.hl{color:inherit;background:color-mix(in srgb,var(--accent) 22%,transparent
 .pop-item small.warn{color:var(--warn);font-weight:600}
 .pop-label{padding:4px 9px 2px;font-size:10.5px;font-weight:600;color:var(--faint)}
 .pop-sep{height:1px;background:var(--hair);margin:3px 6px}
+.ready-global,.ready-fold,.ready-task-icon{flex:none;white-space:nowrap}
+.ready-global[data-mode="off"]{color:var(--muted)}
+.ready-fold,.ready-task-icon{
+  border:0;padding:0 2px;background:transparent;color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;
+}
+.ready-task-icon.strong,.ready-choice[data-ready-mode="strong"][aria-checked="true"] .ico{color:var(--warn)}
+.ready-menu{width:min(224px,calc(100% - 16px));overflow-x:hidden}
+.ready-global-label{display:grid;gap:2px;text-align:left;white-space:nowrap}
+.ready-menu .pop-item:not(.ready-choice)[aria-checked="true"] > .ico{color:var(--accent-text)}
+.ready-switch{position:relative;width:24px;height:14px;border-radius:var(--r-pill);background:var(--track-bg)}
+.ready-switch::after{content:"";position:absolute;inset:2px auto 2px 2px;width:10px;border-radius:50%;background:var(--chip)}
+[aria-checked="true"] > .ready-switch{background:var(--accent-text)}
+[aria-checked="true"] > .ready-switch::after{transform:translateX(10px)}
+.ready-segments{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:3px;gap:2px;
+  border-radius:var(--r-m);background:var(--track-bg);box-shadow:var(--track-edge);
+}
+.ready-segments .ready-choice{
+  justify-content:center;gap:3px;padding:3px 0;white-space:nowrap;font-size:11px;min-width:0;
+}
+.ready-segments .ready-choice[aria-checked="true"]{background:var(--chip);box-shadow:var(--shadow-chip)}
+.row-notify-flash > .task-row{
+  animation:ready-flash 2s ease-out var(--ready-flash-delay,0ms) both;
+}
+@keyframes ready-flash{
+  from{box-shadow:inset 0 0 0 100vmax color-mix(in srgb,var(--warn) 16%,transparent)}
+  to{box-shadow:inset 0 0 0 100vmax transparent}
+}
+@media (prefers-reduced-motion:reduce){
+  .row-notify-flash > .task-row{animation:none;box-shadow:inset 0 0 0 100vmax color-mix(in srgb,var(--warn) 10%,transparent)}
+}
 .pop-hint{padding:4px 9px;font-size:11px;color:var(--accent-text);display:flex;align-items:center;gap:5px}
 
 .modal-backdrop{position:fixed;inset:0;z-index:70;background:var(--scrim);display:none;align-items:flex-start;justify-content:center;padding:46px 8px 10px;overflow:hidden}
@@ -898,7 +929,8 @@ const I = {
   dot: '<svg class="status-dot" viewBox="0 0 8 8" aria-hidden="true"><circle cx="4" cy="4" r="4"/></svg>',
   pinSolid: '<svg class="ico xs solid" style="color:var(--accent-text)" viewBox="0 0 24 24"><path d="M8.2 3.4A1.4 1.4 0 0 1 9.6 2h4.8a1.4 1.4 0 0 1 1.4 1.4c0 .7-.4 1.2-1 1.4l.6 5.1c1.6.5 2.7 1.8 3 3.4.1.6-.4 1.2-1 1.2H13v6.5a1 1 0 0 1-2 0v-6.5H6.6c-.6 0-1.1-.6-1-1.2.3-1.6 1.4-2.9 3-3.4l.6-5.1c-.6-.2-1-.7-1-1.4Z"/></svg>',
   bellLine: '<svg class="ico xs" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 7v2h16v-2s-2-1-2-7Z"/><path d="M10 21h4"/></svg>',
-  bellSolid: '<svg class="ico xs solid" style="color:var(--accent-text)" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 7v2h16v-2s-2-1-2-7ZM9 19h6a3 3 0 0 1-6 0Z"/></svg>',
+  bellRingSolid: '<svg class="ico xs solid" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 7v2h16v-2s-2-1-2-7ZM9 19h6a3 3 0 0 1-6 0Z"/><path fill="none" stroke="currentColor" d="M3 9a9 9 0 0 1 3-6m15 6a9 9 0 0 0-3-6"/></svg>',
+  bellOff: '<svg class="ico xs" viewBox="0 0 24 24"><path d="M8 4a6 6 0 0 1 10 4c0 2 .2 3.5.6 4.7M6 8c0 6-2 7-2 7v2h13m-7 4h4M3 3l18 18"/></svg>',
   pinLine: '<svg class="ico xs" viewBox="0 0 24 24"><path d="M9 3h6l-.7 6.5c1.5.6 2.5 1.9 2.7 3.5H7c.2-1.6 1.2-2.9 2.7-3.5L9 3Z"/><line x1="12" y1="13" x2="12" y2="21"/></svg>',
   zapSolid: '<svg class="ico xs solid" style="color:var(--warn)" viewBox="0 0 24 24"><path d="M13.2 2.2a.8.8 0 0 0-1.4-.4L4.4 12.6a.8.8 0 0 0 .7 1.3h5.4l-1.2 7.9a.8.8 0 0 0 1.4.6l8.9-11.2a.8.8 0 0 0-.6-1.3h-5.8z"/></svg>',
   starSolid: '<svg class="ico xs solid" style="color:var(--warn)" viewBox="0 0 24 24"><path d="M12 2.4l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.2l-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.9z"/></svg>',
@@ -984,7 +1016,7 @@ const deepSearch = newSearchState();
 const historySearch = newSearchState();
 const olderHistory = { items: [], offset: 0, hasMore: true, pending: false, message: '' };
 // 等别人回默认展开，其他组默认收起，刷新清单时保留折叠状态
-let openFolds = { review: false, wait: true, waitAged: false, ai: false, defer: false };
+let openFolds = { review: false, wait: true, waitAged: false, ai: false, defer: false, me: true };
 let toastTimer = null;
 let toastUndoFn = null;
 const busyIds = new Set();
@@ -1629,8 +1661,10 @@ function renderNowSections(meList, toReviewList){
   let meHtml = '';
   if (meList.length) {
     meHtml += `<div class="zx-sec" data-zx-block="me">
-      <div class="zx-sec-head" title="AI 已停下，需要你回答、确认或动手。"><span class="zx-sec-l">${I.meGroup}<span>待我处理</span><span class="zx-sec-cnt">${meList.length}</span></span></div>
-      <div class="zx-card" data-zx-list="me">${meList.map(t => renderTaskItem(t)).join('')}</div>
+      <div class="zx-sec-head" title="AI 已停下，需要你回答、确认或动手。"><span class="zx-sec-l">${I.meGroup}<span>待我处理</span><span class="zx-sec-cnt">${meList.length}</span></span>
+        <span class="inline-fold-r">${renderGlobalNotifyButton()}<button type="button" class="ready-fold chev ${openFolds.me ? 'rot' : ''}" aria-label="待我处理列表" aria-expanded="${openFolds.me}" onclick="toggleFold('me')">${I.chev}</button></span>
+      </div>
+      ${openFolds.me ? `<div class="zx-card" data-zx-list="me">${meList.map(t => renderTaskItem(t)).join('')}</div>` : ''}
     </div>`;
   }
   const unknownList = tasks.filter(t => t.seg === 'unknown');
@@ -2634,11 +2668,12 @@ function renderAiItem(t){
   const isExp = expandedId === t.id;
   const isAct = activeTaskId === t.id;
   const isBusy = busyIds.has(t.id);
+  const notifyIcon = renderReadyNotifyIcon(t);
   return `<div class="compact-item ${isAct ? 'active-chat' : ''} ${isExp ? 'expanded' : ''} ${isBusy ? 'is-busy' : ''}" data-id="${esc(t.id)}">
     <div class="compact-row" onclick="doFocus('${esc(t.id)}')" oncontextmenu="openContextMenu(event,'${esc(t.id)}')">
       <div class="compact-l">
         <span class="zm-dot ok">${I.dot}</span>
-        ${t.pinned || t.notifyOnReady ? `<span class="task-icons">${t.pinned ? `<span title="已置顶">${I.pinSolid}</span>` : ''}${t.notifyOnReady ? renderReadyNotifyIcon() : ''}</span>` : ''}
+        ${t.pinned || notifyIcon ? `<span class="task-icons">${t.pinned ? `<span title="已置顶">${I.pinSolid}</span>` : ''}${notifyIcon}</span>` : ''}
         <span class="compact-title">${esc(t.title)}</span>
       </div>
       <div class="compact-r">
@@ -2689,8 +2724,52 @@ function renderOpenButton(t){
     onclick="event.stopPropagation();${action}">${icon}${label}</button>`;
 }
 
-function renderReadyNotifyIcon(){
-  return `<span title="已设做完提醒">${I.bellSolid}</span>`;
+const READY_GLOBAL_OPTIONS = [
+  ['all', '逐条提醒', '全部待我处理 · 逐条提醒'],
+  ['priority', '仅重点', '仅重点与强提醒'],
+  ['off', '已暂停', '全局暂停'],
+];
+
+function globalNotifyOption(){
+  return READY_GLOBAL_OPTIONS.find(([mode]) => mode === board.notifyConfig?.mode) || READY_GLOBAL_OPTIONS[0];
+}
+
+function renderGlobalNotifyButton(){
+  const [mode, label] = globalNotifyOption();
+  return `<button type="button" class="zm-btn xs ready-global" data-mode="${mode}" data-pop-trigger="ready:global-notify"
+    aria-haspopup="menu" aria-expanded="${openMenu?.kind === 'global-notify'}"
+    onclick="event.stopPropagation();togglePopMenu('ready','global-notify')">${mode === 'off' ? I.bellOff : I.bellLine}${label}</button>`;
+}
+
+function renderGlobalNotifyMenu(){
+  const [selected] = globalNotifyOption();
+  const enabled = board.notifyConfig?.strongSound !== false;
+  const rows = READY_GLOBAL_OPTIONS.map(([mode, , label]) => `<button type="button" class="pop-item" role="menuitemradio"
+    aria-checked="${mode === selected}" onclick="doSetGlobalNotify('${mode}')">
+    <span class="ready-global-label">${label}${mode === 'off' ? '<small>保留各会话偏好</small>' : ''}</span>
+    ${mode === selected ? I.check : ''}</button>`).join('');
+  return `<div class="pop-menu ready-menu" role="menu" aria-label="待我处理桌面提醒">${rows}<div class="pop-sep"></div>
+    <button type="button" class="pop-item" role="menuitemcheckbox" aria-checked="${enabled}"
+      onclick="doSetStrongSound(${!enabled})">强提醒轻提示音 <span class="ready-switch" aria-hidden="true"></span></button>
+  </div>`;
+}
+
+function renderReadyNotifyIcon(t){
+  const strong = t.readyNotify === 'strong';
+  if (!strong && t.readyNotify !== 'mute') return '';
+  const label = strong ? '强提醒：完成立即提醒，5 分钟未看补提醒一次' : '不提醒：仅归入待我处理，不弹桌面通知';
+  return `<button type="button" class="ready-task-icon ${strong ? 'strong' : 'mute'}" data-pop-trigger="${esc(t.id)}:task-notify"
+    title="${label}" aria-label="${label}" aria-haspopup="menu" aria-expanded="${openMenu?.kind === 'task-notify' && openMenu?.id === t.id}"
+    onclick="event.stopPropagation();togglePopMenu(this.closest('[data-id]').dataset.id,'task-notify')">${strong ? I.bellRingSolid : I.bellOff}</button>`;
+}
+
+function renderReadySegments(t){
+  const selected = t.readyNotify || 'default';
+  const options = [['default', '默认', ''], ['strong', '强提醒', I.bellRingSolid], ['mute', '不提醒', I.bellOff]];
+  return `<div class="ready-segments" role="group" aria-label="会话提醒">${options.map(([mode, label, icon]) =>
+    `<button type="button" class="pop-item ready-choice" role="menuitemradio" data-ready-mode="${mode}" aria-checked="${mode === selected}"
+      ${mode === 'default' ? `title="跟随全局：${globalNotifyOption()[1]}"` : ''}
+      data-ready-id="${esc(t.id)}" onclick="doSetTaskNotify(this.dataset.readyId,'${mode}')">${icon}${label}</button>`).join('')}</div>`;
 }
 
 function renderTaskItem(t){
@@ -2700,10 +2779,13 @@ function renderTaskItem(t){
   const isBusy = busyIds.has(t.id) && !openingIds.has(t.id);
   const isLanded = justMovedId === t.id;
   const isReading = t.seg === 'closing' && isAct;
+  const flashAt = t.seg === 'me' ? Number(board.recentNotified?.[t.id]) : 0;
+  const flashAge = Math.max(0, Date.now() - flashAt);
+  const flashing = flashAt > 0 && flashAge < 2000;
   const shortWs = t.ws.includes('/') ? t.ws.split('/').pop() : t.ws;
   const icons = [
     t.pinned ? `<span title="已置顶">${I.pinSolid}</span>` : '',
-    t.notifyOnReady ? renderReadyNotifyIcon() : '',
+    renderReadyNotifyIcon(t),
     t.zap ? `<span title="AI 卡住等待处理">${I.zapSolid}</span>` : '',
     t.star ? `<span title="AI 判定今日重点">${I.starSolid}</span>` : ''
   ].filter(Boolean).join('');
@@ -2742,7 +2824,7 @@ function renderTaskItem(t){
   const cleanNext = stripDupEta(t.next, t.eta);
   const metaRight = [shortWs && !(t.historyRow && isExp) ? `<span class="ws-muted">${esc(shortWs)}</span>` : '', etaLabel ? esc(etaLabel) : ''].filter(Boolean).join(' · ');
 
-  return `<div class="task-item ${t.tabClosed ? 'is-closed' : ''} ${isReading ? 'reading-row' : (isAct ? 'active-chat' : '')} ${isExp ? 'expanded' : ''} ${isBusy ? 'is-busy' : ''} ${isLanded ? 'just-moved' : ''}" data-id="${esc(t.id)}">
+  return `<div class="task-item ${t.tabClosed ? 'is-closed' : ''} ${isReading ? 'reading-row' : (isAct ? 'active-chat' : '')} ${isExp ? 'expanded' : ''} ${isBusy ? 'is-busy' : ''} ${isLanded ? 'just-moved' : ''}${flashing ? ' row-notify-flash' : ''}" data-id="${esc(t.id)}" ${flashing ? `style="--ready-flash-delay:-${flashAge}ms"` : ''}>
     <div class="task-row" onclick="${t.historyRow ? 'doViewArchived' : 'doFocus'}(this.closest('[data-id]').dataset.id)" ${t.historyRow ? '' : `oncontextmenu="openContextMenu(event,this.closest('[data-id]').dataset.id)"`}>
       <div class="task-line1">
         <div class="task-title-wrap">
@@ -2798,9 +2880,6 @@ function renderTaskButtons(t){
     btns.push(`<button type="button" class="zm-btn sm" onclick="doPullBack('${esc(t.id)}',false)">${I.undo}移回待处理</button>`);
   } else if (t.seg === 'ai') {
     btns.push(`<button type="button" class="zm-btn sm${reopenBtn ? '' : ' pri'}" title="仅调整分组到待我处理，不中止后台运行" onclick="doPullBack('${esc(t.id)}',false)">${I.undo}移回待处理</button>`);
-    if (!reopenBtn) {
-      btns.push(`<button type="button" class="zm-btn sm ${t.notifyOnReady ? 'pin-film-on' : ''}" aria-pressed="${Boolean(t.notifyOnReady)}" onclick="doToggleReadyNotify('${esc(t.id)}')">${t.notifyOnReady ? I.bellSolid : I.bellLine}${t.notifyOnReady ? '已设提醒' : '做完提醒'}</button>`);
-    }
   }
   if (showPinInTaskButtons(t)) btns.push(pinBtn);
   btns.push(moreBtn);
@@ -2809,6 +2888,7 @@ function renderTaskButtons(t){
 
 /* ==== 顶层浮层（上下文压缩详情卡 + 下拉菜单 + 右键上下文菜单，挂在 body 永不被裁） ==== */
 function buildPortalMenuHtml(menuState){
+  if (menuState.kind === 'global-notify') return renderGlobalNotifyMenu();
   const t = (board.tasks || []).find(x => x.id === menuState.id);
   if (!t) return '';
   const eid = esc(t.id);
@@ -2859,11 +2939,12 @@ function buildPortalMenuHtml(menuState){
   }
 
   const pinItem = `<button type="button" class="pop-item" role="menuitem" onclick="doTogglePin('${eid}')"><span class="left">${t.pinned ? I.pinSolid : I.pinLine}${t.pinned ? '取消置顶' : '置顶到最前'}</span></button>`;
-  const readyNotifyItem = `<button type="button" class="pop-item" role="menuitem" onclick="doToggleReadyNotify('${eid}')"><span class="left">${t.notifyOnReady ? I.bellSolid : I.bellLine}${t.notifyOnReady ? '取消做完提醒' : '做完提醒'}</span></button>`;
+  const readySegments = renderReadySegments(t);
+  if (menuState.kind === 'task-notify') return `<div class="pop-menu ready-menu" role="menu">${readySegments}</div>`;
+  const readyHeader = readySegments + '<div class="pop-sep"></div>';
   if (menuState.kind === 'more') {
-    const items = [];
+    const items = [readyHeader];
     if (!showPinInTaskButtons(t)) items.push(pinItem);
-    if (t.seg !== 'ai' || renderOpenButton(t)) items.push(readyNotifyItem);
     if (t.tabClosed && !t.waitUnsent && ['me', 'glance', 'unknown'].includes(t.seg)) {
       items.push(`<button type="button" class="pop-item" role="menuitem" onclick="doMoveWait('${eid}')"><span class="left">${I.userClock}移入等别人</span></button>`);
     }
@@ -2881,11 +2962,11 @@ function buildPortalMenuHtml(menuState){
       items.push(`<button type="button" class="pop-item ok" role="menuitem" onclick="doSettle('${eid}')"><span class="left">${I.check}完结</span></button>`);
     }
     items.push(dueItem);
-    return `<div class="pop-menu" role="menu">${items.join('')}</div>`;
+    return `<div class="pop-menu ready-menu" role="menu">${items.join('')}</div>`;
   }
 
   // 右键全功能上下文菜单（全站零手动星标）
-  const rows = [];
+  const rows = [readyHeader];
   if (t.tabClosed && t.sessionId && !String(t.sessionId).startsWith('term-')) {
     rows.push(`<button type="button" class="pop-item" role="menuitem" onclick="doExplicitReopenById('${eid}')"><span class="left">${I.reopenTab}重新打开</span></button>`);
   }
@@ -2921,9 +3002,8 @@ function buildPortalMenuHtml(menuState){
   }
   rows.push('<div class="pop-sep"></div>');
   rows.push(pinItem);
-  rows.push(readyNotifyItem);
   rows.push(dueItem);
-  return `<div class="pop-menu" role="menu">${rows.join('')}</div>`;
+  return `<div class="pop-menu ready-menu" role="menu">${rows.join('')}</div>`;
 }
 
 function renderPortalMenu(animate = false){
@@ -3305,12 +3385,14 @@ window.doTogglePin = async id => {
   if (!res || res.ok === false) return toast(typeof res?.message === 'string' && res.message.trim() ? res.message : '操作失败，请重试');
   toast(res?.pinned ? '已置顶此会话到最前' : '已取消置顶');
 };
-window.doToggleReadyNotify = async id => {
-  closePopMenu();
-  const res = await req('zhixu.toggle_ready_notify', { id }).catch(() => null);
-  if (!res?.ok) return toast(res?.message || '操作失败，请重试');
-  toast(res.notifyOnReady ? '已设做完提醒' : '已取消做完提醒');
-};
+async function updateReadyNotify(name, input){
+  closePopMenu(true);
+  const res = await req(name, input).catch(() => null);
+  if (!res?.ok) toast(res?.message || '操作失败，请重试');
+}
+window.doSetTaskNotify = (id, mode) => updateReadyNotify('zhixu.set_ready_notify', { id, mode });
+window.doSetGlobalNotify = mode => updateReadyNotify('zhixu.set_global_notify', { mode });
+window.doSetStrongSound = enabled => updateReadyNotify('zhixu.set_strong_sound', { enabled });
 window.doDefer = async (id, untilLabel) => {
   if (busyIds.has(id)) return;
   const t = (board.tasks || []).find(x => x.id === id);

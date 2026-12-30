@@ -188,13 +188,13 @@ export async function readIntegrationSettings(orca) {
   };
 }
 
-async function readReadyNotifyMode(orca) {
+async function readReadyNotifyConfig(orca) {
   try {
     const settings = orca.settings;
     const values = typeof settings?.getAll === 'function' ? await settings.getAll() : await settings?.get?.();
-    return normalizeReadyNotifyMode(values?.readyNotifyMode);
+    return { mode: normalizeReadyNotifyMode(values?.readyNotifyMode), strongSound: values?.readyNotifyStrongSound !== false };
   } catch {
-    return normalizeReadyNotifyMode();
+    return { mode: 'all', strongSound: true };
   }
 }
 
@@ -758,6 +758,8 @@ export function snapshotSignature(snap) {
   if (!snap || !snap.ok) return '';
   return JSON.stringify({
     updateNotice: snap.updateNotice,
+    notifyConfig: snap.notifyConfig,
+    recentNotified: snap.recentNotified,
     focusedSessionId: snap.focusedSessionId,
     hasReplyWatchTool: snap.hasReplyWatchTool,
     focusedTabNonChat: Boolean(snap.focusedTabNonChat),
@@ -768,7 +770,7 @@ export function snapshotSignature(snap) {
     alerts: snap.alerts,
     tasks: (snap.tasks || []).map((t) => [
       t.id, t.title, t.providerTitle || '', t.seg, t.phase, t.phaseReason, t.pendingCardKind, t.pendingCardCount, t.activeWorkerCount || 0,
-      t.pinned, t.notifyOnReady, t.star, t.zap, t.due, t.next, t.eta,
+      t.pinned, t.readyNotify, t.star, t.zap, t.due, t.next, t.eta,
       t.seg === 'closing' ? Boolean(t.seen) : false,
       t.compacted, t.waitChat, t.waitCheckedAt, t.waitWatchIssue, t.waitUnbound, t.waitBindCandidates,
       Boolean(t.aiSlow), Boolean(t.unverifiedReply), Boolean(t.hasNewReply),
@@ -1579,8 +1581,60 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   let postClearProtectedMe = null;
   let integrationSettings = await readIntegrationSettings(orca);
   let integrationGen = 0;
-  let readyNotifyMode = await readReadyNotifyMode(orca);
+  let notifyConfig = await readReadyNotifyConfig(orca);
   const readyNotifyTracker = createReadyNotifyTracker();
+  const recentNotifiedByTaskId = new Map();
+  const readyFlashMs = 2000;
+  let readyNotifyTimer;
+  let readyFlashTimer;
+
+  function clearReadyFollowups() {
+    readyNotifyTracker.clearFollowups();
+    clearTimeout(readyNotifyTimer);
+  }
+
+  function cancelReadyFollowup(id) {
+    readyNotifyTracker.cancel(id);
+    if (readyNotifyTracker.nextDueAt() === null) clearTimeout(readyNotifyTimer);
+  }
+
+  function scheduleReadyFollowup(gen, minDelay = 0) {
+    clearTimeout(readyNotifyTimer);
+    const due = readyNotifyTracker.nextDueAt();
+    if (due === null || !integrationIsCurrent(gen)) return;
+    readyNotifyTimer = setTimeout(() => {
+      if (!integrationIsCurrent(gen)) return;
+      void refreshFreshSnapshot('ready.followup').catch(() => {}).finally(() => {
+        if (integrationIsCurrent(gen)) scheduleReadyFollowup(gen, 1000);
+      });
+    }, Math.max(minDelay, due - Date.now()));
+  }
+
+  function readyFlashSnapshot() {
+    const now = Date.now();
+    for (const [id, at] of recentNotifiedByTaskId) {
+      if (now - at >= readyFlashMs) recentNotifiedByTaskId.delete(id);
+    }
+    return Object.fromEntries(recentNotifiedByTaskId);
+  }
+
+  function broadcastReadyFlash(gen) {
+    clearTimeout(readyFlashTimer);
+    if (!integrationIsCurrent(gen)) return;
+    const recentNotified = readyFlashSnapshot();
+    if (lastSnapshot) lastSnapshot.recentNotified = recentNotified;
+    if (lastDisplaySnapshot) {
+      lastDisplaySnapshot = { ...lastDisplaySnapshot, recentNotified };
+      lastSignature = snapshotSignature(lastDisplaySnapshot);
+      orca.panels.post('board.updated', lastDisplaySnapshot);
+    }
+    if (recentNotifiedByTaskId.size) {
+      const first = Math.min(...recentNotifiedByTaskId.values());
+      readyFlashTimer = setTimeout(() => {
+        if (integrationIsCurrent(gen)) broadcastReadyFlash(gen);
+      }, Math.max(0, first + readyFlashMs - Date.now()));
+    }
+  }
   let focusBridgeHandle;
   let paths = createPaths(os.homedir(), process.env, integrationSettings);
   const manifest = readJson(path.join(PLUGIN_DIR, 'orca-plugin.json'), {});
@@ -2246,6 +2300,8 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
         }
       }
       snap.updateNotice = updates.notice;
+      snap.notifyConfig = notifyConfig;
+      snap.recentNotified = readyFlashSnapshot();
       lastSnapshot = snap;
       let reviewPlan;
       let settlementPreview;
@@ -2383,12 +2439,36 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   async function syncStatusBarAndNotify(snap, gen = integrationGen) {
     if (!integrationIsCurrent(gen)) return;
-    if (snap === lastSnapshot) {
-      const notices = readyNotifyTracker.collect(snap, { mode: readyNotifyMode });
-      for (const { title, body } of notices) {
-        if (!integrationIsCurrent(gen) || readyNotifyMode === 'off') break;
-        await orca.host.call('notifications.show', { title, body }).catch(() => {});
+    if (snap === lastSnapshot && !snap.sourceHealth?.degraded) {
+      const notices = readyNotifyTracker.collect(snap, { mode: notifyConfig.mode });
+      for (const { taskId, level, title, body } of notices) {
+        if (!integrationIsCurrent(gen) || notifyConfig.mode === 'off') break;
+        try {
+          const result = await orca.host.call('notifications.show', { title, body });
+          if (!integrationIsCurrent(gen)) break;
+          if (result?.delivered === false || result?.ok === false) {
+            cancelReadyFollowup(taskId);
+            continue;
+          }
+        } catch {
+          if (!integrationIsCurrent(gen)) break;
+          cancelReadyFollowup(taskId);
+          continue;
+        }
+        if (notifyConfig.mode === 'off') break;
+        if (level === 'strong') readyNotifyTracker.confirmDelivery(taskId);
+        if (level !== 'normal' && notifyConfig.strongSound && process.platform === 'darwin') {
+          try {
+            const child = spawn('/usr/bin/afplay', ['-v', '0.45', '/System/Library/Sounds/Glass.aiff'],
+              { detached: true, stdio: 'ignore' });
+            child.on('error', () => {});
+            child.unref();
+          } catch {}
+        }
+        recentNotifiedByTaskId.set(taskId, Date.now());
+        broadcastReadyFlash(gen);
       }
+      scheduleReadyFollowup(gen);
     }
     const updateIfCurrent = payload => integrationIsCurrent(gen) && updateStatusBarIfChanged(payload);
     const tasks = snap.tasks || [];
@@ -3012,6 +3092,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
         return returnClosedHint();
       }
     }
+    if (r.focusedTab || wasAlreadyExact) cancelReadyFollowup(id || task?.id || `orca_${sid}`);
     finishReviewFocus(r.focusedTab || wasAlreadyExact, wasAlreadyExact);
     scheduleDebouncedRefresh('focus', 0, { forcePost: true, priority: true });
     return { ok: true, switchedWs: r.switchedWs, focusedTab: r.focusedTab, method: String(r.method || ''), reason: String(r.reason || '') };
@@ -3200,6 +3281,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       watermark: wm,
     }, markedAt);
 
+    if (r.ok) cancelReadyFollowup(key);
     if (action === 'defer' && r.ok) stopWechatWatch(key, nativeId, 'removed_from_wait');
 
     const canAutoClose = Boolean(title && !compacted && !alreadyClosed && sid && !sid.startsWith('term-'));
@@ -3575,6 +3657,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
         if (err?.code === 'user_lock_busy') return userLockBusyResponse();
         throw err;
       }
+      cancelReadyFollowup(key);
       stopWechatWatch(key, nativeId, 'completed', { legacyResolve: true });
       const clearedWaits = await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true, isCurrent: () => legacyIsCurrent(gen) });
       if (!integrationIsCurrent(gen)) return integrationChanged();
@@ -4074,13 +4157,35 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     return { ok: res.ok };
   });
 
-  const directActions = ['toggle_star', 'toggle_pin', 'toggle_ready_notify', 'set_due', 'mark_seen', 'unmark_seen', 'delete_idea', 'hide_meeting', 'unhide_meeting', 'restore_meetings'];
+  handlePanel('zhixu.set_global_notify', async ({ mode } = {}) => {
+    if (!['all', 'priority', 'off'].includes(mode)) return { ok: false };
+    await orca.settings.set('readyNotifyMode', mode);
+    notifyConfig = { ...notifyConfig, mode };
+    if (mode === 'off') clearReadyFollowups();
+    await refreshFreshSnapshot('set_global_notify');
+    return { ok: true };
+  });
+
+  handlePanel('zhixu.set_strong_sound', async ({ enabled } = {}) => {
+    const strongSound = Boolean(enabled);
+    await orca.settings.set('readyNotifyStrongSound', strongSound);
+    notifyConfig = { ...notifyConfig, strongSound };
+    await refreshFreshSnapshot('set_strong_sound');
+    return { ok: true };
+  });
+
+  const directActions = ['toggle_star', 'toggle_pin', 'toggle_ready_notify', 'set_ready_notify', 'set_due', 'mark_seen', 'unmark_seen', 'delete_idea', 'hide_meeting', 'unhide_meeting', 'restore_meetings'];
   for (const act of directActions) {
     handlePanel(`zhixu.${act}`, async (input = {}) => {
       const wm = input.id ? (input.watermark || findTaskWatermark(input.id)) : null;
       try {
         const r = mutateUserAction(paths, act, wm ? { ...input, watermark: wm } : input);
-        await requestRefresh(act, true);
+        if (r.ok && (act === 'set_ready_notify' || act === 'toggle_ready_notify')) {
+          if (!(r.readyNotify === 'strong' || r.notifyOnReady)) cancelReadyFollowup(input.id);
+          await refreshFreshSnapshot(act);
+        } else {
+          await requestRefresh(act, true);
+        }
         return r;
       } catch (err) {
         if (err?.code === 'user_lock_busy') return userLockBusyResponse();
@@ -4430,6 +4535,9 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     if (legacyChanged) {
       integrationGen += 1;
       readyNotifyTracker.reset();
+      clearReadyFollowups();
+      clearTimeout(readyFlashTimer);
+      recentNotifiedByTaskId.clear();
       stopWechatShadow();
       stopFileWatchers();
       paths = createPaths(os.homedir(), process.env, next);
@@ -4456,7 +4564,10 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     orca.storage?.onDidChange?.(change => { void updates.syncSeen(change); }),
     orca.settings?.onDidChange?.(({ key } = {}) => {
       settingsWrite = settingsWrite.then(async () => {
-        if (!key || key === 'readyNotifyMode') readyNotifyMode = await readReadyNotifyMode(orca);
+        if (!key || key === 'readyNotifyMode' || key === 'readyNotifyStrongSound') {
+          notifyConfig = await readReadyNotifyConfig(orca);
+          if (notifyConfig.mode === 'off') clearReadyFollowups();
+        }
         if (!key || key === 'enableLocalFocusBridge' || key === 'enableLegacyLocalIntegration') {
           await applyIntegrationSettings();
         }
@@ -4500,6 +4611,10 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       disposed = true;
       if (activeWorker === worker) activeWorker = undefined;
       clearTimeout(hydrationRetry);
+      readyNotifyTracker.reset();
+      clearReadyFollowups();
+      clearTimeout(readyFlashTimer);
+      recentNotifiedByTaskId.clear();
       clearInterval(liveFocusTimer);
       reviewFlow = resetReviewFlow(reviewFlow);
       tabAx.close();
