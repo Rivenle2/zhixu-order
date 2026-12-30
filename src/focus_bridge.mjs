@@ -1,5 +1,6 @@
 import { createWorkspaceRegistry, normalizeWorkspacePath, sameWorkspace, toHostWorkspaceId } from './workspace_id.mjs';
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,9 +8,9 @@ import path from 'node:path';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_LINE_BYTES = 4096;
 
-export function defaultFocusSocketPath(homeDir = os.homedir()) {
+export function defaultFocusSocketPath(homeDir = os.homedir(), attDir = '') {
   if (process.env.ZHIXU_FOCUS_SOCK) return process.env.ZHIXU_FOCUS_SOCK;
-  return path.join(homeDir, '.claude', 'attention', 'runtime', 'focus.sock');
+  return path.join(attDir || path.join(homeDir, '.zhixu'), 'runtime', 'focus.sock');
 }
 
 function defaultSleep(ms) {
@@ -79,6 +80,7 @@ export function createFocusBridgeController({
   activateOrcaApp,
   sleep = defaultSleep,
   log = () => {},
+  isClosed = () => false,
 } = {}) {
   let latestSeq = 0;
   let queue = Promise.resolve();
@@ -139,6 +141,7 @@ export function createFocusBridgeController({
     if (fm?.reason === 'ax_untrusted' || fm?.reason === 'not_macos' || fm?.reason === 'orca_not_running') {
       return { ok: false, reason: fm.reason };
     }
+    if (isSuperseded()) return { ok: false, reason: 'superseded' };
     if (typeof activateOrcaApp === 'function') {
       await activateOrcaApp();
     }
@@ -183,7 +186,7 @@ export function createFocusBridgeController({
   }
 
   async function executeFocus(sid, reqId, mySeq) {
-    const isSuperseded = () => mySeq !== latestSeq;
+    const isSuperseded = () => isClosed() || mySeq !== latestSeq;
     if (isSuperseded()) return { ok: false, verified: false, reason: 'superseded', message: '已被更新的跳转请求替代' };
 
     const info = await resolveSession(sid);
@@ -261,6 +264,7 @@ export function createFocusBridgeController({
         }
       }
 
+      if (isSuperseded()) return { ok: false, verified: false, reason: 'superseded' };
       if (!info.title) {
         return { ok: false, verified: false, reason: 'empty_title', message: '目标会话缺少标题，无法严格匹配标签页' };
       }
@@ -305,6 +309,7 @@ export function createFocusBridgeController({
     }
 
     async function reopenAndVerify() {
+      if (isSuperseded()) return { ok: false, verified: false, reason: 'superseded' };
       if (!info.title) {
         return { ok: false, verified: false, reason: 'empty_title', message: '已关闭会话缺少标题，无法原生重开' };
       }
@@ -425,8 +430,16 @@ export function startFocusBridge({
   sleep = defaultSleep,
 } = {}) {
   const log = (msg) => orca?.log?.(msg);
+  const inactive = { active: false, dispose() {} };
+  if (Buffer.byteLength(socketPath, 'utf8') > 100) {
+    log('zhixu-order focus bridge disabled: socket path exceeds 100 UTF-8 bytes');
+    return inactive;
+  }
+  let closed = false;
+  let ownedInode;
+  const activeConnections = new Set();
   const activateOrcaApp = async () => {
-    if (typeof execFileAsync === 'function') {
+    if (!closed && typeof execFileAsync === 'function') {
       await execFileAsync('/usr/bin/open', ['-a', 'Orca'], { timeout: 3000 });
     }
   };
@@ -434,36 +447,51 @@ export function startFocusBridge({
     reopenClosedChatSession,
     orca,
     store,
-    runTabAx,
+    runTabAx: (action, title, args, opts) => closed
+      ? Promise.resolve({ ok: false, reason: 'bridge_closed' })
+      : runTabAx(action, title, args, { ...opts, beforeRetry: () => !closed && (opts?.beforeRetry?.() ?? true) }),
     pickTabIndexShortcut,
     activateOrcaApp,
     sleep,
     log,
+    isClosed: () => closed,
   });
 
   const sockDir = path.dirname(socketPath);
+  // Node unlinks its bind path on close. Publish a separate hard link so
+  // closing this listener cannot unlink a replacement at the public path.
+  const bindPath = path.join(sockDir, randomBytes(4).toString('hex'));
+  if (Buffer.byteLength(bindPath, 'utf8') > 100) {
+    log('zhixu-order focus bridge disabled: socket directory path is too long');
+    return inactive;
+  }
   try {
     fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(sockDir, 0o700);
-  } catch {}
-  try {
-    if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
-  } catch {}
+    const dir = fs.lstatSync(sockDir);
+    if (!dir.isDirectory() || (dir.mode & 0o077) || (process.getuid && dir.uid !== process.getuid())) {
+      log('zhixu-order focus bridge disabled: runtime directory must be private and owned by the current user');
+      return inactive;
+    }
+  } catch (err) {
+    log(`zhixu-order focus bridge directory unavailable: ${err.message}`);
+    return inactive;
+  }
 
   const server = net.createServer((conn) => {
+    if (closed) { conn.destroy(); return; }
+    activeConnections.add(conn);
+    conn.once('close', () => activeConnections.delete(conn));
     let buf = '';
     let settled = false;
     const replyAndEnd = (obj) => {
-      if (settled) return;
+      if (closed || settled) return;
       settled = true;
-      try {
-        conn.end(`${JSON.stringify(obj)}\n`);
-      } catch {}
+      conn.end(`${JSON.stringify(obj)}\n`);
     };
     conn.setTimeout(15000, () => replyAndEnd({ ok: false, reason: 'socket_timeout' }));
     conn.on('error', () => {});
-    conn.on('data', (chunk) => {
-      if (settled) return;
+    conn.on('data', async (chunk) => {
+      if (closed || settled) return;
       buf += chunk.toString('utf8');
       if (Buffer.byteLength(buf, 'utf8') > MAX_LINE_BYTES) {
         replyAndEnd({ ok: false, reason: 'payload_too_large' });
@@ -471,40 +499,109 @@ export function startFocusBridge({
       }
       const nl = buf.indexOf('\n');
       if (nl === -1) return;
-      const line = buf.slice(0, nl).trim();
-      let parsed = null;
+      conn.pause();
+      let parsed;
       try {
-        parsed = JSON.parse(line);
+        parsed = JSON.parse(buf.slice(0, nl));
       } catch {
         replyAndEnd({ ok: false, reason: 'invalid_json' });
         return;
       }
-      Promise.resolve(controller.handleCommand(parsed))
-        .then((res) => replyAndEnd(res))
-        .catch((err) => replyAndEnd({ ok: false, reason: `handler_error:${err?.message || err}` }));
+      try {
+        if (closed) return;
+        const result = await controller.handleCommand(parsed);
+        if (closed) return;
+        replyAndEnd(result);
+      } catch (err) {
+        replyAndEnd({ ok: false, reason: `handler_error:${err?.message || err}` });
+      }
     });
   });
 
+  function dispose() {
+    if (closed) return;
+    closed = true;
+    server.close();
+    for (const conn of activeConnections) conn.destroy();
+    try {
+      if (ownedInode !== undefined && fs.lstatSync(socketPath).ino === ownedInode) {
+        fs.unlinkSync(socketPath);
+      }
+    } catch {}
+  }
+
   server.on('error', (err) => {
-    log(`zhixu-order focus_bridge socket error: ${err?.message || err}`);
+    log(`zhixu-order focus bridge socket error: ${err.message}`);
+    dispose();
   });
 
-  server.listen(socketPath, () => {
+  function publishSocket() {
+    const inode = fs.lstatSync(bindPath).ino;
+    fs.linkSync(bindPath, socketPath);
+    if (fs.lstatSync(socketPath).ino !== inode) throw new Error('public socket changed during startup');
+    ownedInode = inode;
+    log(`zhixu-order focus bridge listening on ${socketPath}`);
+  }
+
+  function socketPublishFailed(err) {
+    log(`zhixu-order focus bridge could not publish socket: ${err.message}`);
+    dispose();
+  }
+
+  // A prior worker can leave a socket behind after an abrupt exit. Only
+  // replace a socket that refused a connection and still has the same inode.
+  function checkExistingSocket() {
+    const previous = fs.lstatSync(socketPath);
+    if (!previous.isSocket() || (process.getuid && previous.uid !== process.getuid())) {
+      socketPublishFailed(new Error('public path is not an owned socket'));
+      return;
+    }
+    const probe = net.createConnection(socketPath);
+    activeConnections.add(probe);
+    probe.once('close', () => activeConnections.delete(probe));
+    probe.setTimeout(500, () => {
+      probe.destroy();
+      if (!closed) socketPublishFailed(new Error('existing public socket did not respond'));
+    });
+    probe.once('connect', () => {
+      probe.destroy();
+      if (!closed) socketPublishFailed(new Error('existing public socket is already listening'));
+    });
+    probe.once('error', err => {
+      if (closed) return;
+      try {
+        if (err.code === 'ECONNREFUSED') {
+          if (fs.lstatSync(socketPath).ino !== previous.ino) throw new Error('existing public socket changed');
+          fs.unlinkSync(socketPath);
+        } else if (err.code !== 'ENOENT') {
+          throw err;
+        }
+        publishSocket();
+      } catch (error) {
+        socketPublishFailed(error);
+      }
+    });
+  }
+
+  server.listen(bindPath, () => {
+    if (closed) return;
     try {
-      fs.chmodSync(socketPath, 0o600);
-    } catch {}
-    log(`zhixu-order focus_bridge listening on ${socketPath}`);
+      fs.chmodSync(bindPath, 0o600);
+      try { publishSocket(); }
+      catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        checkExistingSocket();
+      }
+    } catch (err) {
+      socketPublishFailed(err);
+    }
   });
 
   return {
+    get active() { return !closed && ownedInode !== undefined; },
     socketPath,
     server,
     controller,
-    dispose() {
-      try { server.close(); } catch {}
-      try {
-        if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
-      } catch {}
-    },
+    dispose,
   };
 }

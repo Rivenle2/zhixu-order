@@ -38,7 +38,7 @@ import {
 import { createOrcaDbPaths, extractSessionHintsFromHtmlUrl, extractSessionIdFromTabId, OrcaNativeStore, partitionStructuredChatsByOpenTabs } from './orca_store.mjs';
 import { LIVE_PHASE } from './state_machine.mjs';
 import { createHtmlTabAutoCloser } from './html_tab_cleanup.mjs';
-import { startFocusBridge } from './focus_bridge.mjs';
+import { defaultFocusSocketPath, startFocusBridge } from './focus_bridge.mjs';
 
 import { compareSemver, resolveUpdateNotice } from './update_notice.mjs';
 
@@ -94,7 +94,7 @@ export async function resolveOwnPluginKey(orca, { pluginDir = PLUGIN_DIR, execFi
   return await pluginKeyLookups.get(dir) || 'local.zhixu-order';
 }
 
-export function createUpdateNoticeState({ storage, seenFile, currentVersion, changelog, onCleared }) {
+export function createUpdateNoticeState({ storage, seenFile, currentVersion, changelog, onCleared, isCurrent = () => true }) {
   const key = 'zhixu.lastSeenVersion';
   let notice = null;
   let confirmed = false;
@@ -110,6 +110,7 @@ export function createUpdateNoticeState({ storage, seenFile, currentVersion, cha
   }
 
   async function persist(version) {
+    if (!isCurrent()) return false;
     let saved = false;
     if (typeof storage?.set === 'function') {
       try {
@@ -117,6 +118,7 @@ export function createUpdateNoticeState({ storage, seenFile, currentVersion, cha
         saved = true;
       } catch {}
     }
+    if (!isCurrent()) return false;
     try {
       atomicWriteJson(seenFile, { version });
       saved = true;
@@ -127,6 +129,7 @@ export function createUpdateNoticeState({ storage, seenFile, currentVersion, cha
   const ready = (async () => {
     let seen;
     try { seen = await storage?.get?.(key); } catch {}
+    if (!isCurrent()) return;
     const local = readJson(seenFile, null)?.version;
     if (typeof local === 'string' && (!seen || compareSemver(local, seen) > 0)) seen = local;
     if (confirmed || isConfirmed(seen)) {
@@ -145,6 +148,7 @@ export function createUpdateNoticeState({ storage, seenFile, currentVersion, cha
       if (!currentVersion || version !== currentVersion) return Promise.resolve(false);
       if (confirmed) return Promise.resolve(true);
       dismissal ??= ready.then(async () => {
+        if (!isCurrent()) return false;
         if (confirmed || !notice) return true;
         if (await persist(currentVersion)) confirm();
         return confirmed;
@@ -155,7 +159,7 @@ export function createUpdateNoticeState({ storage, seenFile, currentVersion, cha
       if (change?.key !== key) return;
       let seen;
       try { seen = await storage?.get?.(key); } catch { return; }
-      if (isConfirmed(seen)) confirm();
+      if (isCurrent() && isConfirmed(seen)) confirm();
     },
   };
 }
@@ -167,11 +171,20 @@ export async function readWorkspaceSettings(orca, manifest, explicitKeys = new S
     // Orca returns the static default for both absent values and matching writes.
     // A recorded setting change distinguishes the second case.
     return Object.fromEntries((manifest?.contributes?.settings || [])
-      .filter(({ key, default: initial }) => typeof values?.[key] === 'string' && (values[key] !== initial || explicitKeys.has(key)))
+      .filter(({ key, type, default: initial }) => (type === 'string' || type === undefined) && typeof values?.[key] === 'string' && (values[key] !== initial || explicitKeys.has(key)))
       .map(({ key }) => [key, values[key]]));
   } catch {
     return null;
   }
+}
+
+export async function readIntegrationSettings(orca) {
+  let values;
+  try { values = await orca.settings?.get?.(); } catch {}
+  return {
+    enableLocalFocusBridge: values?.enableLocalFocusBridge === true,
+    enableLegacyLocalIntegration: values?.enableLegacyLocalIntegration === true,
+  };
 }
 
 function sleep(ms) {
@@ -443,20 +456,23 @@ function waitsForSession(paths, key, nativeId) {
     waitSessionAliases(wait.session_id || wait.session_key).some(alias => aliases.has(alias)));
 }
 
-async function resolveWaitsForSession(paths, key, nativeId, { excludeWechat = false } = {}) {
-  return resolveWaits(paths, waitsForSession(paths, key, nativeId).filter(wait => !excludeWechat || !isWechatWait(wait)));
+async function resolveWaitsForSession(paths, key, nativeId, { excludeWechat, isCurrent }) {
+  if (!isCurrent()) return 0;
+  return resolveWaits(paths, waitsForSession(paths, key, nativeId).filter(wait => !excludeWechat || !isWechatWait(wait)), isCurrent);
 }
 
-async function resolveWaits(paths, waits) {
+async function resolveWaits(paths, waits, isCurrent) {
+  if (!paths.waitingLedgerTool || !isCurrent()) return 0;
   let count = 0;
   for (const wait of waits) {
+    if (!isCurrent()) return 0;
     const wid = String(wait.wait_id || wait.id || '');
     if (wid && fs.existsSync(paths.waitingLedgerTool)) {
       const result = await execFileAsync(PYTHON_BIN, [paths.waitingLedgerTool, 'resolve', wid], { timeout: 10000 });
       if (result.ok) count += 1;
     }
   }
-  return count;
+  return isCurrent() ? count : 0;
 }
 
 async function readReplyWatchResult(paths, args) {
@@ -506,7 +522,7 @@ async function startWatchingMovedWait(paths, key, nativeId, { title, ws, chatId 
 
 function maybeRefreshMeetingsAsync(paths) {
   try {
-    if (!fs.existsSync(paths.meetingsEntry)) return;
+    if (!paths.meetingsEntry || !fs.existsSync(paths.meetingsEntry)) return;
     const child = spawn(PYTHON_BIN, ['-B', paths.meetingsEntry, 'meetings-fetch'], {
       detached: true,
       stdio: 'ignore',
@@ -518,12 +534,11 @@ function maybeRefreshMeetingsAsync(paths) {
 /**
  * 用各工作区真实存活终端清单裁剪 terminalByPane 缓存，彻底清除已关闭终端残留的旧事件状态。
  */
-export async function pruneClosedTerminals(terminalByPane, workspaces, focusedContext, hostAgents, orcaHost) {
+export function pruneClosedTerminals(terminalByPane, focusedContext, hostAgents) {
   if (!terminalByPane || terminalByPane.size === 0) return 0;
-  const wsIds = new Set((workspaces || []).map((w) => String(w?.id || '')).filter(Boolean));
   const liveTermIdsByWs = new Map();
 
-  // 1. 当前焦点工作区已有免费终端清单
+  // 只裁剪宿主已提供完整终端清单的当前工作区。
   const focusedWsId = String(focusedContext?.workspaceId || '');
   if (focusedWsId && Array.isArray(focusedContext?.terminals)) {
     const s = new Set(focusedContext.terminals.map((t) => String(t?.id || '')).filter(Boolean));
@@ -533,34 +548,10 @@ export async function pruneClosedTerminals(terminalByPane, workspaces, focusedCo
     liveTermIdsByWs.set(focusedWsId, s);
   }
 
-  // 2. 其他工作区按需调用 terminal.list 核对（仅针对缓存里有条目的工作区）
-  const needWsIds = new Set();
-  for (const ev of terminalByPane.values()) {
-    const wid = String(ev?.worktreeId || '');
-    if (wid && wsIds.has(wid) && !liveTermIdsByWs.has(wid)) {
-      needWsIds.add(wid);
-    }
-  }
-  if (needWsIds.size > 0 && orcaHost?.has?.('terminal.list')) {
-    await Promise.all(Array.from(needWsIds).map(async (wid) => {
-      try {
-        const res = await orcaHost.call('terminal.list', { workspaceId: wid });
-        if (res && Array.isArray(res.terminals) && !res.truncated) {
-          liveTermIdsByWs.set(wid, new Set(res.terminals.map((t) => String(t?.id || '')).filter(Boolean)));
-        }
-      } catch {}
-    }));
-  }
-
   let removed = 0;
   for (const [paneKey, ev] of Array.from(terminalByPane.entries())) {
     const wid = String(ev?.worktreeId || '');
     const tid = String(ev?.terminalId || '');
-    if (wid && wsIds.size > 0 && !wsIds.has(wid)) {
-      terminalByPane.delete(paneKey);
-      removed += 1;
-      continue;
-    }
     if (wid && tid && liveTermIdsByWs.has(wid) && !liveTermIdsByWs.get(wid).has(tid)) {
       terminalByPane.delete(paneKey);
       removed += 1;
@@ -666,7 +657,7 @@ export function detectTabCloseTear({
   return null;
 }
 
-export async function resolveHtmlLinkedSession(store, profile, liveAgents, activeWorkers, user) {
+export async function resolveHtmlLinkedSession(store, profile, liveAgents, activeWorkers, user, readHeadMeta = true) {
   const excludeWorker = orchestrationWorkerFilter(activeWorkers, user);
   const openSessions = liveAgents.filter((agent) => !excludeWorker(agent));
   const liveBySid = new Map(liveAgents.map((agent) => [agent.orcaSessionId || agent.sessionId, agent]));
@@ -680,7 +671,7 @@ export async function resolveHtmlLinkedSession(store, profile, liveAgents, activ
   };
   const url = profile?.activeBrowserTab?.url;
   if (!url || profile.focusedSessionId || (profile.activeTabType && profile.activeTabType !== 'browser')) return null;
-  const hints = extractSessionHintsFromHtmlUrl(url, { readHeadMeta: true });
+  const hints = extractSessionHintsFromHtmlUrl(url, { readHeadMeta });
   if (!hints) return null;
   if (hints.kind === 'exact_uuid') {
     const live = findHtmlSessionByUuid(openSessions.filter((agent) => agent.kind !== 'terminal'), hints.uuid);
@@ -709,7 +700,7 @@ export function resolveStatusBarTarget(snap) {
   return meta.archived ? { via: 'html_archived', task: null, meta, url: meta.url } : null;
 }
 
-export async function verifyHtmlStatusTarget(store, target, browserWorktreeId, registry = null, user) {
+export async function verifyHtmlStatusTarget(store, target, browserWorktreeId, registry = null, user, readHeadMeta = true) {
   const matches = (profile) => profile?.ok && !profile.focusedSessionId
     && (!profile.activeTabType || profile.activeTabType === 'browser')
     && sameWorkspace(profile.activeWorktreeId, browserWorktreeId, registry)
@@ -720,7 +711,7 @@ export async function verifyHtmlStatusTarget(store, target, browserWorktreeId, r
   const chats = await store.readStructuredChats();
   const { openSessions } = partitionStructuredChatsByOpenTabs(chats.sessions, profile);
   const activeWorkers = await store.readActiveOrchestrationWorkers?.();
-  const resolved = await resolveHtmlLinkedSession(store, profile, openSessions, activeWorkers, user);
+  const resolved = await resolveHtmlLinkedSession(store, profile, openSessions, activeWorkers, user, readHeadMeta);
   if (!resolved?.sessionId || resolved.sessionId !== target.meta.sessionId) return false;
   store.profileCache.wsRev = -1;
   const latest = await store.readProfileFocus();
@@ -1560,7 +1551,13 @@ export function createReviewAdvanceExecutor({ orca, store, runTabAx, getFlow, se
   };
 }
 
-export default function activate(orca, { liveRetryMs = 5000 } = {}) {
+let activeWorker;
+
+export function deactivate() {
+  activeWorker?.dispose();
+}
+
+export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   const tabAx = new TabAxDaemon();
   // A scan already running when the user clicks cannot block the input daemon.
   const livePollAx = new TabAxDaemon();
@@ -1569,15 +1566,23 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     sanitizeJsonValue(await handler(input)));
   let workspaceRegistry = createWorkspaceRegistry();
   let postClearProtectedMe = null;
-  const paths = createPaths();
+  let integrationSettings = await readIntegrationSettings(orca);
+  let integrationGen = 0;
+  let focusBridgeHandle;
+  let paths = createPaths(os.homedir(), process.env, integrationSettings);
   const manifest = readJson(path.join(PLUGIN_DIR, 'orca-plugin.json'), {});
-  const updates = createUpdateNoticeState({
-    storage: orca.storage,
-    seenFile: path.join(paths.attDir, 'orca_seen_version.json'),
-    currentVersion: manifest.version,
-    changelog: readJson(path.join(PLUGIN_DIR, 'CHANGELOG.json'), {}),
-    onCleared: refreshClearedUpdateNotice,
-  });
+  function createUpdates() {
+    const gen = integrationGen;
+    return createUpdateNoticeState({
+      storage: orca.storage,
+      seenFile: path.join(paths.attDir, 'orca_seen_version.json'),
+      currentVersion: manifest.version,
+      changelog: readJson(path.join(PLUGIN_DIR, 'CHANGELOG.json'), {}),
+      onCleared: refreshClearedUpdateNotice,
+      isCurrent: () => integrationIsCurrent(gen),
+    });
+  }
+  let updates = createUpdates();
   let profile = loadWorkspaceProfile(paths);
   const settingsKey = 'zhixu.explicitWorkspaceSettings';
   const storedSettings = Promise.resolve().then(() => orca.storage?.get?.(settingsKey))
@@ -1608,10 +1613,14 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   function stopWechatWatch(key, nativeId, reason, { legacyResolve = false } = {}) {
+    const gen = integrationGen;
+    const isCurrent = () => legacyIsCurrent(gen);
+    if (!isCurrent()) return false;
     const stoppable = wait => isWechatWait(wait) && wait.expired_reason !== 'timeout_24h';
     if (!key || (!wechatOperations.has(key) && !waitsForSession(paths, key, nativeId).some(stoppable))) return false;
 
     void queueWechatOperation(key, async () => {
+      if (!isCurrent()) return;
       const waits = waitsForSession(paths, key, nativeId).filter(stoppable);
       if (!waits.length) return;
       // The tool accepts the bare and prefixed Orca ID. Pass the ledger ID as
@@ -1624,6 +1633,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       }
       let failure = '';
       for (const session of sessions) {
+        if (!isCurrent()) return;
         const tool = paths.replyWatchTool;
         if (!tool || !fs.existsSync(tool)) {
           failure = 'tool_missing';
@@ -1638,8 +1648,10 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           break;
         }
       }
+      if (!isCurrent()) return;
       if (legacyResolve && ['tool_missing', 'unsupported_command'].includes(failure)) {
-        await resolveWaits(paths, waits);
+        await resolveWaits(paths, waits, isCurrent);
+        if (!isCurrent()) return;
       }
       const waitId = wait => String(wait.wait_id || wait.id);
       const open = loadOpenWaits(paths.waitingLedgerPath).filter(isWechatWait);
@@ -1656,7 +1668,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       });
       if (failure) orca.log?.(`zhixu-order wechat stop: ${failure}`);
       scheduleDebouncedRefresh('wechat_stop', 0);
-    }).catch(() => orca.log?.('zhixu-order wechat stop: status_write_failed'));
+    }).catch(() => {
+      if (isCurrent()) orca.log?.('zhixu-order wechat stop: status_write_failed');
+    });
     return true;
   }
   let lastDisplaySnapshot = null;
@@ -1674,6 +1688,24 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   let focusBusyCount = 0;
   const workspaceFocusObservers = new Set();
   let disposed = false;
+
+  function integrationIsCurrent(gen) {
+    return !disposed && gen === integrationGen;
+  }
+
+  function legacyIsCurrent(gen) {
+    return integrationIsCurrent(gen) && integrationSettings.enableLegacyLocalIntegration;
+  }
+
+  function canReadHtmlHead(filePath) {
+    return integrationSettings.enableLegacyLocalIntegration || !isLegacyHomePath(filePath);
+  }
+
+  function isLegacyHomePath(filePath) {
+    const root = path.join(paths.homeDir, '.claude');
+    const absolute = path.resolve(filePath);
+    return absolute === root || absolute.startsWith(root + path.sep);
+  }
 
   function setLiveFocusHint(target, wsId, profile, source) {
     liveFocusHint = { ...target, wsId, source, at: Date.now(), baseWsRev: profile?.wsRev, baseFocus: profile };
@@ -1787,7 +1819,15 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   let manualHydrationRequested = false;
 
   async function hydrateLiveRegistry(reason) {
-    if (hydrationFailedAt && Date.now() - hydrationFailedAt < liveRetryMs) return null;
+    if (hydrationFailedAt) {
+      const remaining = liveRetryMs - (Date.now() - hydrationFailedAt);
+      if (remaining > 0) {
+        if (reason === 'live.retry' && !disposed) {
+          hydrationRetry = setTimeout(() => void requestRefresh('live.retry'), remaining);
+        }
+        return null;
+      }
+    }
     const token = liveRegistry.beginHydration();
     const res = await readWorktreePsViaCli();
     clearTimeout(hydrationRetry);
@@ -1869,6 +1909,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   async function requestRefresh(reason = 'event', forcePost = false) {
+    if (disposed) return null;
     if (reason === 'cmd.refresh') manualHydrationRequested = true;
     if (inFlight) {
       queueRefreshAfterFlight(forcePost);
@@ -1895,6 +1936,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   async function collectSnapshot(reason = 'event', forcePost = false) {
+    const gen = integrationGen;
     const flowAtRead = reviewFlow;
     const focusSeqAtRead = focusRequestSeq;
     const contextEpochAtRead = liveAxEpoch;
@@ -1922,6 +1964,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       needHydration ? hydrateLiveRegistry(reason) : null,
     ]);
 
+    if (!integrationIsCurrent(gen)) return null;
     if (chatRes.ok === false || profileRes.ok === false) hasHealthyOpenBaseline = false;
 
     if (!driverLogged && store.driver.kind) {
@@ -1937,7 +1980,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const hostAgents = (hostAgentsRes?.agents || []).map((a) => ({ ...a, workspaceId: focusedWsId }));
 
     // 每次快照先按真实终端清单裁剪已关闭终端的旧事件缓存，避免关窗后仍留「AI 在做 / 待批权限」
-    await pruneClosedTerminals(terminalByPane, workspaces, lastFocusedContext, hostAgents, orca.host);
+    pruneClosedTerminals(terminalByPane, ctxRes, hostAgents);
 
     let liveAgents = [];
     let orphanedClosedChats = [];
@@ -2077,11 +2120,12 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         prevTabIdBySid, curLiveIds, protectedClose,
       });
       if (closedSessions.length) {
-        void closeLinkedHtmlTabs({ closedSessions, remainingOpenSessions: liveAgents })
+        void closeLinkedHtmlTabs({ closedSessions, remainingOpenSessions: liveAgents, readHeadMeta: canReadHtmlHead })
           .catch(() => orca.log?.('zhixu-order html-tab-cleanup: skipped reason=lookup_failed'));
       }
       for (const item of candidates) {
         const tabState = await store.isSessionTabOpenState(item.sessionId);
+        if (!integrationIsCurrent(gen)) return null;
         if (tabState === 'unknown') continue;
         const prevTid = prevTabIdBySid.get(item.sessionId) || '';
         if (tabState !== 'closed' && !isChatTabAbsentFromProfile(profileRes, item.sessionId, prevTid)) continue;
@@ -2091,7 +2135,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           by: 'orca-tab-close',
         });
         stopWechatWatch(item.id, item.nativeId, 'completed', { legacyResolve: true });
-        await resolveWaitsForSession(paths, item.id, item.nativeId, { excludeWechat: true });
+        await resolveWaitsForSession(paths, item.id, item.nativeId, { excludeWechat: true, isCurrent: () => legacyIsCurrent(gen) });
+        if (!integrationIsCurrent(gen)) return null;
         orca.log?.(`zhixu-order auto-settled manually closed tab: ${item.id} (${item.title})`);
       }
     }
@@ -2107,7 +2152,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     }
     const recentClosedChats = Array.from(closedMap.values());
     if (!closedRes?.ok && (liveShrunk || reason === 'init' || reason === 'cmd.refresh' || (nowMs - cachedSearchAt) > 300_000)) {
-      cachedSearchHits = await readRecentClosedHits();
+      const hits = await readRecentClosedHits();
+      if (!integrationIsCurrent(gen)) return null;
+      cachedSearchHits = hits;
       cachedSearchAt = nowMs;
     }
 
@@ -2115,6 +2162,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     const deferredClosedRes = missingTrackedSids.length
       ? await store.readSessionsByIds(missingTrackedSids)
       : { ok: true, sessions: [] };
+    if (!integrationIsCurrent(gen)) return null;
     const deferredClosedChats = deferredClosedRes?.ok ? deferredClosedRes.sessions : [];
     const backgroundChats = bgRes?.ok ? bgRes.sessions : [];
 
@@ -2127,9 +2175,11 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     if (hint && profileFocus === profileRes && hint === liveFocusHint) liveFocusHint = null;
     if (profileFocus !== profileRes) activeWorktreeId = profileFocus.activeWorktreeId;
     const currentUser = readJson(paths.userFile, {});
-    const htmlLinkedSession = await resolveHtmlLinkedSession(store, profileFocus, liveAgents, orchWorkersRes, currentUser);
+    const htmlLinkedSession = await resolveHtmlLinkedSession(store, profileFocus, liveAgents, orchWorkersRes, currentUser, canReadHtmlHead);
+    if (!integrationIsCurrent(gen)) return null;
     await updates.ready;
     const pluginSettings = await readWorkspaceSettings(orca, manifest, await storedSettings);
+    if (!integrationIsCurrent(gen)) return null;
     profile = loadWorkspaceProfile(paths);
     const snapInput = {
       workspaceProfile: profile,
@@ -2163,6 +2213,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       lastReconcileAt = Date.now();
       orca.log?.(`zhixu-order workspace mismatch: ${mismatches.map(m => m.direction).join(',')}`);
       await hydrateLiveRegistry('mismatch_reconcile');
+      if (!integrationIsCurrent(gen)) return null;
       liveAgents = staticAgents.map(enrich);
       snap = currentSnapshot();
     }
@@ -2244,7 +2295,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         refreshContext.exit(() => scheduleAutoCloseWaits(snap.tasks, nowMs));
       }
       recordDecisionTrail(paths.trailFile, trailFingerprints, snap.tasks, snap.generatedAt, mismatches);
-      if (snap.meetingsStale && (nowMs - lastMeetingsTriggerAt) > 120_000) {
+      if (['cmd.refresh', 'cmd.openSchedule'].includes(reason) && snap.meetingsStale && (nowMs - lastMeetingsTriggerAt) > 120_000) {
         lastMeetingsTriggerAt = nowMs;
         maybeRefreshMeetingsAsync(paths);
       }
@@ -2317,12 +2368,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     });
   }
 
-  async function syncStatusBarAndNotify(snap) {
+  async function syncStatusBarAndNotify(snap, gen = integrationGen) {
+    const updateIfCurrent = payload => integrationIsCurrent(gen) && updateStatusBarIfChanged(payload);
     const tasks = snap.tasks || [];
     const me = tasks.filter((t) => t.seg === 'me');
     const zaps = me.filter((t) => t.zap).length;
     const summaryTone = computeSummaryUrgency(snap);
-    await updateStatusBarIfChanged({
+    await updateIfCurrent({
       id: 'zhixu-summary',
       text: `知序 · 待办 ${me.length}`,
       tone: summaryTone,
@@ -2331,7 +2383,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     });
 
     if (zaps > 0) {
-      await updateStatusBarIfChanged({
+      await updateIfCurrent({
         id: 'zhixu-zap',
         text: `卡住 ${zaps}`,
         tone: 'warning',
@@ -2339,7 +2391,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         visible: true,
       });
     } else {
-      await updateStatusBarIfChanged({
+      await updateIfCurrent({
         id: 'zhixu-zap',
         visible: false,
       });
@@ -2347,14 +2399,14 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
     const urgentMeet = (snap.meetings || []).find((m) => !m.hidden && m.inMin >= 0 && m.inMin <= 5);
     if (urgentMeet) {
-      await updateStatusBarIfChanged({
+      await updateIfCurrent({
         id: 'zhixu-meeting',
         text: `${urgentMeet.inMin}分后 · ${urgentMeet.title}`.slice(0, 40),
         tone: 'warning',
         tooltip: `${urgentMeet.time} 即将开始，点击查看日程`,
         visible: true,
       });
-      if (!notifiedMeetings.has(urgentMeet.id)) {
+      if (integrationIsCurrent(gen) && !notifiedMeetings.has(urgentMeet.id)) {
         notifiedMeetings.add(urgentMeet.id);
         await orca.host.call('notifications.show', {
           title: `${urgentMeet.inMin} 分钟后开会：${urgentMeet.title}`,
@@ -2362,13 +2414,15 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         }).catch(() => {});
       }
     } else {
-      await updateStatusBarIfChanged({
+      await updateIfCurrent({
         id: 'zhixu-meeting',
         visible: false,
       });
     }
 
+    if (!integrationIsCurrent(gen)) return;
     await deliverDueIdeaNotifications(snap);
+    if (!integrationIsCurrent(gen)) return;
 
     // 右侧当前会话状态条（上下文用量与热窗 ＋ 完结当前）
     const target = resolveStatusBarTarget(snap);
@@ -2376,12 +2430,12 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       await hideCurrentStatusBar();
       return;
     }
-    await updateStatusBarIfChanged(htmlSessionStatusItem(target));
+    await updateIfCurrent(htmlSessionStatusItem(target));
     const cur = target.task;
     if (!cur) {
       clearSbConfirm();
-      await updateStatusBarIfChanged({ id: 'zhixu-current-ctx', visible: false });
-      await updateStatusBarIfChanged({ id: 'zhixu-current-done', visible: false });
+      await updateIfCurrent({ id: 'zhixu-current-ctx', visible: false });
+      await updateIfCurrent({ id: 'zhixu-current-done', visible: false });
       return;
     }
     const viaHtml = target.via === 'html';
@@ -2405,7 +2459,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         if (ctxK >= 750) ctxTone = 'danger';
         else if ((ctxK >= 350 && liveHeat > 0) || ctxK >= 500) ctxTone = 'warning';
       }
-      await updateStatusBarIfChanged({
+      await updateIfCurrent({
         id: 'zhixu-current-ctx',
         text: ctxText,
         tone: ctxTone,
@@ -2413,12 +2467,12 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         visible: true,
       });
     } else {
-      await updateStatusBarIfChanged({ id: 'zhixu-current-ctx', visible: false });
+      await updateIfCurrent({ id: 'zhixu-current-ctx', visible: false });
     }
 
     if (cur.seg === 'ai' || cur.isBlank) {
       clearSbConfirm();
-      await updateStatusBarIfChanged({ id: 'zhixu-current-done', visible: false });
+      await updateIfCurrent({ id: 'zhixu-current-done', visible: false });
     } else {
       const isReview = cur.seg === 'closing';
       const isConfirm = !isReview && sbConfirmId === cur.id;
@@ -2427,7 +2481,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       const doneText = isReview
         ? '完结并关页'
         : (isConfirm ? `确认完结 · ${shortT}` : viaHtml ? '完结' : '完结 · ' + shortT).slice(0, 60);
-      await updateStatusBarIfChanged({
+      await updateIfCurrent({
         id: 'zhixu-current-done',
         text: doneText,
         tone: isConfirm ? 'warning' : (isReview ? 'success' : 'neutral'),
@@ -2438,11 +2492,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   async function deliverDueIdeaNotifications(snapshot) {
+    const gen = integrationGen;
     return deliverDueIdeaNotificationsWithDeps(snapshot, {
       paths,
       showNotification: (payload) => orca.host.call('notifications.show', payload),
       memorySet: notifyingIdeaKeys,
       refreshFn: (reason, force) => {
+        if (!integrationIsCurrent(gen)) return;
         if (inFlight) {
           queueRefreshAfterFlight(force);
           return;
@@ -2453,7 +2509,10 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   function setupFileWatchers() {
-    try { fs.mkdirSync(paths.attDir, { recursive: true }); } catch {}
+    const gen = integrationGen;
+    if (!paths.legacyIntegrationEnabled) {
+      try { fs.mkdirSync(paths.attDir, { recursive: true }); } catch {}
+    }
     // 目录级监听（不直接盯 -wal 单文件，避免 SQLite checkpoint 删建 -wal 后监听失灵）
     const watchSpecs = [
       // 平面 1：Orca 原生结构化聊天与编排工作者 WAL 门铃
@@ -2490,16 +2549,16 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         matchAllJson: true,
         delayMs: 140,
       },
-      {
+      ...(paths.waitingLedgerPath ? [{
         dir: path.dirname(paths.waitingLedgerPath),
         files: new Set([path.basename(paths.waitingLedgerPath)]),
         delayMs: 180,
-      },
-      {
+      }] : []),
+      ...(paths.replyWatchStatePath ? [{
         dir: path.dirname(paths.replyWatchStatePath),
-        files: new Set([path.basename(paths.replyWatchStatePath), path.basename(paths.replyWatchHealthPath)]),
+        files: new Set([path.basename(paths.replyWatchStatePath), path.basename(paths.replyWatchHealthPath), path.basename(paths.replyWatchStopPath)]),
         delayMs: 180,
-      },
+      }] : []),
       ...(paths.candidateFile ? [{
         dir: path.dirname(paths.candidateFile),
         files: new Set([path.basename(paths.candidateFile)]),
@@ -2508,8 +2567,9 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     ];
     for (const spec of watchSpecs) {
       try {
-        if (!fs.existsSync(spec.dir)) continue;
+        if (!spec.dir || !fs.statSync(spec.dir).isDirectory()) continue;
         const watcher = fs.watch(spec.dir, { persistent: false }, (_evt, filename) => {
+          if (!integrationIsCurrent(gen)) return;
           const name = String(filename || '');
           const isUiHot = spec.dir === dbPaths.profileDir;
           const reviewWatch = reviewFlow.state === 'ACTIVE' && (isUiHot || spec.dir === dbPaths.supportDir);
@@ -2919,24 +2979,6 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (success) confirmReviewFocus(sid, alreadyExact);
       else reviewFlow = resetReviewFlow(reviewFlow);
     };
-    // 终端会话直接走 Orca 官方 terminal.focus（不依赖顶部聊天标签栏）
-    if (sid.startsWith('term-') && orca.host.has('terminal.focus')) {
-      const terminalId = sid.slice(5);
-      if (terminalId) {
-        try {
-          const tf = await withWorkspaceSwitch(() => request === focusRequestSeq
-            ? orca.host.call('terminal.focus', { terminalId }) : null);
-          if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
-          if (tf?.focused) {
-            await requestRefresh('focus', true);
-            if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
-            return { ok: true, switchedWs: true, focusedTab: true, method: 'terminal.focus' };
-          }
-        } catch (err) {
-          if (err?.message === 'workspace_changed') return { ok: false, reason: 'workspace_changed' };
-        }
-      }
-    }
 
     if (request !== focusRequestSeq) return { ok: false, reason: 'superseded' };
     const r = await focusChatTab({ workspaceId: resolvedWsId, id, title: resolvedTitle, sid, tabId: resolvedTabId, engine: resolvedAgent }, request);
@@ -3087,6 +3129,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
    * 4. 读回本轮快照核对真落进目标分组才报成功，没落进就如实返回失败。
    */
   async function moveIntentAndClose(input, { action, field, target, refreshReason, reqSeq }) {
+    const gen = integrationGen;
     const key = String(input.id || '');
     if (!key) return { ok: false, reason: 'missing_id', message: '缺少会话编号' };
     const task = (lastSnapshot?.tasks || []).find((x) => x.id === key);
@@ -3114,6 +3157,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if ((closeCancelSeqByKey.get(key) || 0) !== expectedSeq) {
         return { ok: false, reason: 'cancelled', message: '已撤销移动' };
       }
+      if (!integrationIsCurrent(gen)) return integrationChanged();
       if (c.ok) {
         compacted = true;
         compactReqId = extractSendRequestId(c.stdout);
@@ -3123,6 +3167,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
 
     // 先记账（closedTab 只写已知事实），再关标签
     const markedAt = Date.now() / 1000;
+    if (!integrationIsCurrent(gen)) return integrationChanged();
     const r = mutateUserAction(paths, action, {
       ...input,
       title,
@@ -3140,6 +3185,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     let closedTab = alreadyClosed;
     if (canAutoClose) {
       closedTab = await enqueueTabClose(key, (isCancelled) => closeTabForSession(title, workspaceId, { sid, tabId: task?.tabId || '', engine, isCancelled, reqSeq }));
+      if (!integrationIsCurrent(gen)) return integrationChanged();
       if (closedTab) {
         mutateUserAction(paths, 'mark_closed_tab', { id: key, field, at: markedAt });
         await sleep(90);
@@ -3173,12 +3219,14 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       };
     }
     let waitBind;
-    if (action === 'move_wait' && paths.replyWatchTool) {
+    if (action === 'move_wait' && legacyIsCurrent(gen) && paths.replyWatchTool) {
       waitBind = await queueWechatOperation(key, () => {
+        if (!legacyIsCurrent(gen)) return null;
         const current = readJson(paths.userFile, null)?.['转等别人回']?.[key];
         if (current?.at !== markedAt) return null;
         return startWatchingMovedWait(paths, key, nativeId, { title, ws });
       });
+      if (!legacyIsCurrent(gen)) return integrationChanged();
       if (waitBind?.ok) waitBindCandidates.delete(key);
       if (waitBind?.action === 'pick_required' && waitBind.candidates.length && findUnboundWait(key)) {
         waitBindCandidates.set(key, {
@@ -3212,13 +3260,16 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   handlePanel('zhixu.bind_wait_chat', async (input = {}) => {
+    const gen = integrationGen;
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     const id = String(input.id || '');
     const chatId = String(input.chatId || '').trim();
     const task = findUnboundWait(id);
     if (!task || !chatId) return { ok: false, message: '该会话当前没有可补绑的等待' };
-    const result = await queueWechatOperation(id, () => startWatchingMovedWait(paths, id, task.nativeId || input.nativeId, {
+    const result = await queueWechatOperation(id, () => legacyIsCurrent(gen) && startWatchingMovedWait(paths, id, task.nativeId || input.nativeId, {
       title: task.title || input.title, ws: task.ws || input.ws, chatId,
     }));
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     if (!result?.ok) return { ...result, ok: false, message: '未能绑定监听，请重试' };
     waitBindCandidates.delete(id);
     await requestRefresh('bind_wait_chat', true);
@@ -3230,10 +3281,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   handlePanel('zhixu.load_wait_candidates', async (input = {}) => {
+    const gen = integrationGen;
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     const id = String(input.id || '');
     const task = findUnboundWait(id);
     if (!task) return { ok: false, message: '该会话当前没有可补绑的等待' };
     const result = await readReplyWatchResult(paths, ['recent-chats', '--limit', '3', '--hours', '6']);
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     if (result?.ok !== true) return { ok: false, message: '最近聊天暂不可读，请重试' };
     if (!findUnboundWait(id)) return { ok: false, message: '该会话当前没有可补绑的等待' };
     const candidates = normalizeWaitCandidates(result.chats);
@@ -3243,6 +3297,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   handlePanel('zhixu.mark_wait_sent', async (input = {}) => {
+    const gen = integrationGen;
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     const key = String(input.id || '');
     if (!key) return { ok: false, marked: false, landed: false, seg: '', reason: '', message: '缺少会话编号' };
     const task = lastSnapshot?.tasks?.find((item) => item.id === key);
@@ -3257,10 +3313,12 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       for (const session of sessions) {
         const args = ['-B', tool, 'sent', '--session', String(session)];
         const res = await execFileAsync(PYTHON_BIN, args);
+        if (!legacyIsCurrent(gen)) return integrationChanged();
         if (!res.ok && PYTHON_BIN !== '/usr/bin/python3') await execFileAsync('/usr/bin/python3', args);
       }
     }
     // 以账本读回为准。命令成功返回也可能没有写入任何一笔。
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     const recorded = sessions.size ? matchingWaits() : waits;
     const marked = recorded.length > 0 && !recorded.some(isUnsentWait);
 
@@ -3389,6 +3447,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   handlePanel('zhixu.pull_back', async (input = {}) => {
+    const gen = integrationGen;
     const key = String(input.id || '');
     bumpCloseCancel(key);
     try {
@@ -3403,13 +3462,15 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         else if (tabState === 'open') tabStillClosed = false;
       }
 
+      if (!integrationIsCurrent(gen)) return integrationChanged();
       const r = mutateUserAction(paths, 'pull_back', wm ? { ...input, watermark: wm } : input);
       if (r?.ok && sid) ownClosedSids.delete(sid);
       const nativeId = String(input.nativeId || task?.nativeId || '');
       const waitStopRequested = r.ok && stopWechatWatch(key, nativeId, 'removed_from_wait', { legacyResolve: input.clearWait });
       const clearedWaits = input.clearWait && key
-        ? await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true })
+        ? await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true, isCurrent: () => legacyIsCurrent(gen) })
         : 0;
+      if (!integrationIsCurrent(gen)) return integrationChanged();
       await requestRefresh('pull_back', true);
       return { ...r, reopened: false, tabStillClosed, clearedWaits, ...(waitStopRequested ? { waitStopRequested } : {}) };
     } catch (err) {
@@ -3419,6 +3480,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   async function performSettleArchive(input = {}, { allowCloseFocused = true, reqSeq = ++focusRequestSeq } = {}) {
+    const gen = integrationGen;
     const key = String(input.id || '');
     if (!key) return { ok: false, reason: 'missing_id', message: '缺少会话编号' };
     const task = (lastSnapshot?.tasks || []).find((x) => x.id === key);
@@ -3483,6 +3545,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
             : '会话标签页没关掉，会话已保留，请切回会话后重试',
         };
       }
+      if (!integrationIsCurrent(gen)) return integrationChanged();
       try {
         mutateUserAction(paths, 'settle_archive', {
           ...input, title, workspaceId, nativeId, closedTab: Boolean(closedTab), watermark: wm,
@@ -3492,7 +3555,8 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         throw err;
       }
       stopWechatWatch(key, nativeId, 'completed', { legacyResolve: true });
-      const clearedWaits = await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true });
+      const clearedWaits = await resolveWaitsForSession(paths, key, nativeId, { excludeWechat: true, isCurrent: () => legacyIsCurrent(gen) });
+      if (!integrationIsCurrent(gen)) return integrationChanged();
       cachedSearchAt = 0;
       if (shouldAdvance && verifiedExactClose && !alreadyClosed && closedTab) {
         await refreshFreshSnapshot('settle_archive');
@@ -3587,54 +3651,6 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   // 只读完整清单。禁用、权限不足或截断一律视为不可核对，不能当作「原来没有终端」。
-  async function terminalSnapshot(workspaceId) {
-    if (!workspaceId || !orca.host.has('terminal.list')) return null;
-    try {
-      const result = await orca.host.call('terminal.list', { workspaceId });
-      if (result?.truncated !== false || !Array.isArray(result.terminals)
-          || result.terminals.some(t => !t?.id)) return null;
-      return new Map(result.terminals.map(t => [t.id, t.title]));
-    } catch { return null; }
-  }
-
-  async function cleanupDefaultTerminal(before, hostId, wsPath, sid, reqSeq = focusRequestSeq) {
-    if (!before || !orca.host.has('terminal.read') || !orca.host.has('terminal.close')) return;
-    const expected = wsPath.split('/').pop() || workspaceRegistry.byId.get(hostId)?.name;
-    if (!expected) return;
-    const candidate = async () => {
-      const after = await terminalSnapshot(hostId);
-      if (!after || [...before.keys()].some(id => !after.has(id))) return null;
-      const added = [...after.keys()].filter(id => !before.has(id));
-      return added.length === 1 && after.get(added[0]) === expected ? added[0] : null;
-    };
-    const emptyShell = async terminalId => {
-      const out = await orca.host.call('terminal.read', { terminalId, maxLines: 2000 });
-      if (out?.truncated !== false || !Array.isArray(out.lines)
-          || !out.lines.every(line => typeof line === 'string')) return false;
-      const lines = out.lines.map(line => line.trim()).filter(Boolean);
-      if (!lines.length) return true;
-      // 只接受默认 macOS 提示符。未知格式、命令、第二个提示符、任何输出都保留。
-      const prompt = lines[0].match(/^[\w.-]+@[\w.-]+ (.+) [%$]$/);
-      return lines.length === 1 && prompt?.[1] === expected;
-    };
-    const focused = async () => {
-      const p = await readFreshProfileFocus();
-      return p?.ok && p.focusedSessionId === sid
-        && sameWorkspace(p.activeWorktreeId, hostId, workspaceRegistry, '', wsPath);
-    };
-    try {
-      if (!await focused()) return;
-      const terminalId = await candidate();
-      if (!terminalId || !await emptyShell(terminalId)) return;
-      await sleep(120);
-      if (await candidate() !== terminalId || !await focused() || !await emptyShell(terminalId)) return;
-      if (reqSeq === focusRequestSeq) await orca.host.call('terminal.close', { terminalId });
-    } catch {
-      // 清理没有把握时保留终端，不影响聊天恢复结果。
-      orca.log?.('zhixu-order reopen: default terminal cleanup skipped');
-    }
-  }
-
   async function performReopen({ id, workspaceId, wsPath = '', structuredSessionId = '', agent = '', title = '', providerTitle = '' }, trace, reqSeq) {
     const check = () => { if (reqSeq !== focusRequestSeq) throw new Error('superseded'); };
     check();
@@ -3693,8 +3709,6 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       if (wsPath) axArgs.push('--ws-path', wsPath);
       if (alternate && alternate !== cleanTitle) axArgs.push('--fallback-title', alternate);
       const cross = !inTarget(current);
-      const before = cross ? await terminalSnapshot(mappedId) : null;
-      check();
       const direct = cross && Boolean(wsPath);
       const reveal = args => withWorkspaceSwitch(() => {
         check();
@@ -3764,8 +3778,6 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
           trace.switchedWs = inTarget(landed);
           if (trace.switchedWs) lastFocusedContext = landed;
         }
-        if (trace.switchedWs) await cleanupDefaultTerminal(before, mappedId, wsPath, structSid, reqSeq);
-        check();
       }
       return { ok: verified, verified, method: 'vault_native_reopen',
         mode: verified ? 'reopened' : 'reopen_unconfirmed', reason: verified ? '' : 'tab_not_confirmed' };
@@ -3972,11 +3984,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
         if (reqSeq !== focusRequestSeq) return { ok: false, reason: 'superseded' };
         if (resumed?.ok === false || (!resumed?.terminalId && !resumed?.ok)) return { ok: false, reason: 'resume_failed' };
         if (id) mutateUserAction(paths, 'pull_back', restore);
-        if (resumed?.terminalId && orca.host.has('terminal.focus')) {
-          await orca.host.call('terminal.focus', { terminalId: resumed.terminalId }).catch(() => {});
-        } else if (resumed?.ok === true) {
-          await openWorkspaceIfNeeded(workspaceId, wsPath);
-        }
+        if (resumed?.ok === true) await openWorkspaceIfNeeded(workspaceId, wsPath);
         if (structSid || sessionId) ownClosedSids.delete(structSid || sessionId);
         await requestRefresh('resume_agent', true);
         return { ok: true, mode: 'resumed', terminalId: resumed?.terminalId || '' };
@@ -4032,12 +4040,15 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   handlePanel('zhixu.decide_candidate', async (input = {}) => {
+    const gen = integrationGen;
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     const cid = String(input.id || '');
     const decision = String(input.decision || '');
-    if (!['go', 'skip'].includes(decision) || !fs.existsSync(paths.calLanding)) {
+    if (!['go', 'skip'].includes(decision) || !paths.calLanding || !fs.existsSync(paths.calLanding)) {
       return { ok: false, error: 'invalid decision or landing tool missing' };
     }
     const res = await execFileAsync(PYTHON_BIN, [paths.calLanding, 'candidate', decision, cid], { timeout: 30000 });
+    if (!legacyIsCurrent(gen)) return integrationChanged();
     await requestRefresh('candidate', true);
     return { ok: res.ok };
   });
@@ -4160,7 +4171,7 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     if (target?.via === 'chat') return verifyExactActiveTask(target.task);
     if (!target?.url) return false;
     store.profileCache.wsRev = -1;
-    return verifyHtmlStatusTarget(store, target, snap.htmlBrowserWorktreeId, workspaceRegistry, readJson(paths.userFile, {})).catch(() => false);
+    return verifyHtmlStatusTarget(store, target, snap.htmlBrowserWorktreeId, workspaceRegistry, readJson(paths.userFile, {}), canReadHtmlHead).catch(() => false);
   }
 
   async function refreshedStatusTarget(command, { htmlOnly = false, needsTask = false, idleOnly = false } = {}) {
@@ -4269,19 +4280,121 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     ok: await updates.dismiss(input.version),
   }));
 
+  function stopFocusBridge() {
+    focusBridgeHandle?.dispose();
+    focusBridgeHandle = undefined;
+    // Invalidate only a sidebar reopen started by the bridge.
+    if (bridgeReopenSeq === focusRequestSeq) focusRequestSeq += 1;
+  }
+
+  let bridgeReopenSeq;
+  function setupFocusBridge() {
+    if (!integrationSettings.enableLocalFocusBridge) return;
+    const socketPath = defaultFocusSocketPath(paths.homeDir, paths.attDir);
+    if (!paths.legacyIntegrationEnabled
+      && isLegacyHomePath(socketPath)) {
+      orca.log?.('zhixu-order focus bridge disabled: socket override requires legacy local integration');
+      return;
+    }
+    focusBridgeHandle = startFocusBridge({
+      async reopenClosedChatSession(input) {
+        const seq = ++focusRequestSeq;
+        bridgeReopenSeq = seq;
+        try { return await reopenClosedChatSession(input, seq); }
+        finally { if (bridgeReopenSeq === seq) bridgeReopenSeq = undefined; }
+      },
+      orca, store, runTabAx, pickTabIndexShortcut, execFileAsync, socketPath,
+    });
+  }
+
+  function stopFileWatchers() {
+    for (const watcher of fsWatchers.splice(0)) {
+      try { watcher.close(); } catch {}
+    }
+  }
+
+  const integrationChanged = () => ({
+    ok: false, reason: 'integration_changed', message: '本机协作设置已切换，请刷新后查看结果',
+  });
+
+  let wechatShadowTimer;
+  let shadowInFlight = false;
+
+  function startWechatShadow() {
+    const gen = integrationGen;
+    if (!legacyIsCurrent(gen)) return;
+    const tick = (runShadow = true) => {
+      if (!legacyIsCurrent(gen)) return;
+      const openWechatWaits = loadOpenWaits(paths.waitingLedgerPath).filter(isOpenWechatWait).length;
+      try {
+        atomicWriteJson(paths.replyWatchHeartbeatPath, { at: Date.now() / 1000, pid: process.pid, openWechatWaits });
+      } catch {
+        orca.log?.('zhixu-order wechat heartbeat: write_failed');
+      }
+      const tool = paths.replyWatchTool;
+      if (!runShadow || !openWechatWaits || shadowInFlight || !tool || !fs.existsSync(tool)) return;
+      shadowInFlight = true;
+      void execFileAsync(PYTHON_BIN, ['-B', tool, 'shadow-run', '--if-due'], { timeout: 20_000 })
+        .catch(() => {})
+        .finally(() => { shadowInFlight = false; });
+    };
+    tick(false);
+    wechatShadowTimer = setInterval(tick, 15_000);
+  }
+
+  function stopWechatShadow() {
+    clearInterval(wechatShadowTimer);
+    wechatShadowTimer = undefined;
+  }
+
+  async function applyIntegrationSettings() {
+    const next = await readIntegrationSettings(orca);
+    if (disposed) return;
+    const legacyChanged = next.enableLegacyLocalIntegration !== integrationSettings.enableLegacyLocalIntegration;
+    const focusChanged = next.enableLocalFocusBridge !== integrationSettings.enableLocalFocusBridge;
+    if (!legacyChanged && !focusChanged) return;
+    integrationSettings = next;
+    stopFocusBridge();
+    if (legacyChanged) {
+      integrationGen += 1;
+      stopWechatShadow();
+      stopFileWatchers();
+      paths = createPaths(os.homedir(), process.env, next);
+      profile = loadWorkspaceProfile(paths);
+      updates = createUpdates();
+      waitBindCandidates.clear();
+      autoCloseWaitAttempts.clear();
+      trailFingerprints.clear();
+      notifiedMeetings.clear();
+      lastMeetingsTriggerAt = 0;
+      lastSnapshot = null;
+      lastDisplaySnapshot = null;
+      hasHealthyOpenBaseline = false;
+      historySearchPages.clear();
+    }
+    setupFocusBridge();
+    if (legacyChanged) {
+      startWechatShadow();
+      setupFileWatchers();
+    }
+  }
+
   const disposables = [
     orca.storage?.onDidChange?.(change => { void updates.syncSeen(change); }),
     orca.settings?.onDidChange?.(({ key } = {}) => {
       settingsWrite = settingsWrite.then(async () => {
+        if (!key || key === 'enableLocalFocusBridge' || key === 'enableLegacyLocalIntegration') {
+          await applyIntegrationSettings();
+        }
+        if (disposed) return;
         const keys = await storedSettings;
-        if ((manifest.contributes?.settings || []).some(setting => setting.key === key)) {
+        if ((manifest.contributes?.settings || []).some(setting => setting.type === 'string' && setting.key === key)) {
           keys.add(key);
           try { await orca.storage?.set?.(settingsKey, [...keys]); } catch {}
         }
+        scheduleDebouncedRefresh('settings.changed', 0, { forcePost: true, priority: true });
       });
-      void settingsWrite.then(() => scheduleDebouncedRefresh('settings.changed', 0, {
-        forcePost: true, priority: true,
-      }));
+      return settingsWrite;
     }),
     orca.events.on('agent.status.changed', (ev) => {
       liveRegistry.ingestStatusChanged(ev);
@@ -4301,51 +4414,17 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
     }),
   ];
 
-  disposables.push(startFocusBridge({
-    reopenClosedChatSession,
-    orca,
-    store,
-    runTabAx,
-    pickTabIndexShortcut,
-    execFileAsync,
-  }));
-
-  let shadowInFlight = false;
-  function tickWechatShadow(runShadow = true) {
-    const openWechatWaits = loadOpenWaits(paths.waitingLedgerPath).filter(isOpenWechatWait).length;
-    try {
-      atomicWriteJson(paths.replyWatchHeartbeatPath, { at: Date.now() / 1000, pid: process.pid, openWechatWaits });
-    } catch {
-      orca.log?.('zhixu-order wechat heartbeat: write_failed');
-    }
-    const tool = paths.replyWatchTool;
-    if (!runShadow || !openWechatWaits || shadowInFlight || !tool || !fs.existsSync(tool)) return;
-    shadowInFlight = true;
-    void execFileAsync(PYTHON_BIN, ['-B', tool, 'shadow-run', '--if-due'], { timeout: 20_000 })
-      .catch(() => {})
-      .finally(() => { shadowInFlight = false; });
-  }
-  tickWechatShadow(false);
-  const wechatShadowTimer = setInterval(tickWechatShadow, 15_000);
-
+  startWechatShadow();
   setupFileWatchers();
+  setupFocusBridge();
   void requestRefresh('init', true);
   const liveFocusTimer = setInterval(() => void pollLiveFocus(), LIVE_FOCUS_POLL_MS);
 
-  let replyWatchInFlight = false;
-  const triggerReplyWatch = () => {
-    if (replyWatchInFlight || !paths.replyWatchTool || !fs.existsSync(paths.replyWatchTool)) return;
-    replyWatchInFlight = true;
-    void execFileAsync(PYTHON_BIN, ['-B', paths.replyWatchTool, 'run', '--if-due'], { timeout: 90_000 })
-      .catch(() => {})
-      .finally(() => { replyWatchInFlight = false; });
-  };
-  const replyWatchInitTimer = setTimeout(triggerReplyWatch, 1_500);
-  const replyWatchInterval = setInterval(triggerReplyWatch, 60_000);
-
-  return {
+  const worker = {
     dispose() {
+      if (disposed) return;
       disposed = true;
+      if (activeWorker === worker) activeWorker = undefined;
       clearTimeout(hydrationRetry);
       clearInterval(liveFocusTimer);
       reviewFlow = resetReviewFlow(reviewFlow);
@@ -4354,14 +4433,13 @@ export default function activate(orca, { liveRetryMs = 5000 } = {}) {
       clearSbConfirm();
       if (alarmTimer) clearTimeout(alarmTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
-      clearTimeout(replyWatchInitTimer);
-      clearInterval(replyWatchInterval);
-      clearInterval(wechatShadowTimer);
-      for (const w of fsWatchers) {
-        try { w.close(); } catch {}
-      }
+      stopFocusBridge();
+      stopWechatShadow();
+      stopFileWatchers();
       for (const d of disposables) d?.dispose?.();
       store.close();
     },
   };
+  activeWorker = worker;
+  return worker;
 }

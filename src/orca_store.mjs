@@ -182,7 +182,8 @@ export function extractSessionHintsFromHtmlUrl(rawUrl, { readHeadMeta = false } 
   if (resume) return exact(resume[1], 'resume', filePath);
   const brain = filePath.match(uuidPattern('/agy-sessions/[^/]+/brain/', '/(?:[^/]+/)*[^/]+\\.html?$'));
   if (brain) return exact(brain[1], 'agy_brain', filePath);
-  const id = readHeadMeta ? readHtmlSessionMeta(filePath) : '';
+  const shouldRead = typeof readHeadMeta === 'function' ? readHeadMeta(filePath) : readHeadMeta;
+  const id = shouldRead ? readHtmlSessionMeta(filePath) : '';
   if (id) return exact(id, 'html_meta', filePath);
   return { kind: 'local_html_file', filePath, url: rawUrl };
 }

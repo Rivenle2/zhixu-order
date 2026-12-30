@@ -62,7 +62,7 @@ export function createHtmlTabAutoCloser({ store, execFileAsync, orcaBin, isSessi
     log(`zhixu-order html-tab-cleanup: skipped page=${pageId} reason=${reason}`);
     return { pageId, status: 'skipped', reason };
   };
-  return async function closeLinkedHtmlTabs({ closedSessions, remainingOpenSessions }) {
+  return async function closeLinkedHtmlTabs({ closedSessions, remainingOpenSessions, readHeadMeta }) {
     const confirmed = [];
     for (const session of closedSessions) {
       if (await isSessionStillClosed(sessionIdOf(session), session.tabId || '')) confirmed.push(session);
@@ -70,7 +70,7 @@ export function createHtmlTabAutoCloser({ store, execFileAsync, orcaBin, isSessi
     if (!confirmed.length) return [];
     const pages = await findLinkedBrowserPagesForClosedSessions({
       closedSessions: confirmed, openBrowserPages: await store.readOpenBrowserPages(),
-      remainingOpenSessions, store,
+      remainingOpenSessions, store, readHeadMeta,
     });
     return Promise.all(pages.map(async (page) => {
       const { pageId } = page;

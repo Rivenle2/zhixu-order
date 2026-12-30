@@ -4,7 +4,7 @@ import { normalizeWorkspacePath, sameWorkspace } from './workspace_id.mjs';
  * 知序 Orca 插件常驻状态引擎（纯标准库，热路径零子进程）。
  *
  * 职责：
- * 1. 读取并原子锁写 ~/.claude/attention/user.json 及辅助状态文件（与既有知序格式完全互通）；
+ * 1. 读取并原子锁写当前数据目录的 user.json 及辅助状态文件（与既有知序格式完全互通）；
  * 2. 融合 Orca 原生只读状态库（结构化聊天 + 焦点标签 + 已读确认）、终端实时事件与近 7 天归档历史；
  * 3. 调用 state_machine.mjs 单一「现场 × 接手」状态机与因果水位规则，输出精确分组、排序与差异留痕；
  * 4. 计算下一次精准闹钟时刻（会前 5 分 / 会议起止 / 推迟到期 / 热窗过点 / 日历同步），支撑全事件驱动。
@@ -118,18 +118,21 @@ function compilePattern(pattern) {
 
 const TRAIL_MAX_LINES = 2000;
 
-export function createPaths(homeDir = os.homedir(), env = process.env) {
-  const attDir = path.join(homeDir, '.claude', 'attention');
+export function createPaths(homeDir = os.homedir(), env = process.env, options = {}) {
+  const enableLegacy = options?.enableLegacyLocalIntegration === true;
+  const attDir = enableLegacy ? path.join(homeDir, '.claude', 'attention') : path.join(homeDir, '.zhixu');
   const workspaceProfileFile = path.join(attDir, 'workspace_profile.json');
-  const profile = loadWorkspaceProfile({ workspaceProfileFile });
+  const profile = enableLegacy ? loadWorkspaceProfile({ workspaceProfileFile }) : null;
   const localTool = (key, envKey) => {
+    if (!enableLegacy) return '';
     const value = env[envKey] ?? profile.localTools?.[key];
     return typeof value === 'string' && value.trim() ? path.resolve(homeDir, value.trim()) : '';
   };
-  const replyWatchDir = env.REPLY_WATCH_STATE || path.join(homeDir, '.claude', 'state', 'reply_watch');
+  const replyWatchDir = enableLegacy ? (env.REPLY_WATCH_STATE || path.join(homeDir, '.claude', 'state', 'reply_watch')) : '';
   return {
     homeDir,
     attDir,
+    legacyIntegrationEnabled: enableLegacy,
     signalsDir: path.join(attDir, 'signals'),
     cacheDir: path.join(attDir, 'cache'),
     trailFile: path.join(attDir, 'cache', 'orca-decision-trail.jsonl'),
@@ -142,15 +145,15 @@ export function createPaths(homeDir = os.homedir(), env = process.env) {
     orphanFile: path.join(attDir, 'orca_orphans.json'),
     wokenFile: path.join(attDir, 'orca_woken.json'),
     judgementFile: path.join(attDir, 'judgement.json'),
-    orcaDeliveryDir: path.join(env.WAITING_DELIVERY_DIR || path.join(homeDir, '.claude', 'state', 'waiting_delivery'), 'orca'),
+    orcaDeliveryDir: enableLegacy ? path.join(env.WAITING_DELIVERY_DIR || path.join(homeDir, '.claude', 'state', 'waiting_delivery'), 'orca') : '',
     candidateFile: localTool('candidateFile', 'ZHIXU_CANDIDATE_FILE'),
     calLanding: localTool('calLanding', 'ZHIXU_CAL_LANDING'),
-    waitingLedgerPath: env.WAITING_LEDGER_PATH || path.join(homeDir, '.claude', 'state', 'waiting_ledger.jsonl'),
+    waitingLedgerPath: enableLegacy ? (env.WAITING_LEDGER_PATH || path.join(homeDir, '.claude', 'state', 'waiting_ledger.jsonl')) : '',
     waitingLedgerTool: localTool('waitingLedgerTool', 'ZHIXU_WAITING_LEDGER_TOOL'),
-    replyWatchStatePath: path.join(replyWatchDir, 'waits.json'),
-    replyWatchHealthPath: path.join(replyWatchDir, 'shadow_health.json'),
-    replyWatchHeartbeatPath: path.join(replyWatchDir, 'plugin_heartbeat.json'),
-    replyWatchStopPath: path.join(replyWatchDir, 'plugin_stop_status.json'),
+    replyWatchStatePath: replyWatchDir ? path.join(replyWatchDir, 'waits.json') : '',
+    replyWatchHealthPath: replyWatchDir ? path.join(replyWatchDir, 'shadow_health.json') : '',
+    replyWatchHeartbeatPath: replyWatchDir ? path.join(replyWatchDir, 'plugin_heartbeat.json') : '',
+    replyWatchStopPath: replyWatchDir ? path.join(replyWatchDir, 'plugin_stop_status.json') : '',
     replyWatchTool: localTool('replyWatchTool', 'ZHIXU_REPLY_WATCH_TOOL'),
     devDir: path.join(homeDir, 'dev'),
     meetingsEntry: localTool('meetingsEntry', 'ZHIXU_MEETINGS_ENTRY'),
@@ -158,6 +161,7 @@ export function createPaths(homeDir = os.homedir(), env = process.env) {
 }
 
 export function readJson(filePath, fallback) {
+  if (!filePath) return fallback;
   try {
     if (fs.existsSync(filePath)) {
       return JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -238,6 +242,7 @@ function workspaceProfileWithSettings(localProfile, pluginSettings) {
 export function loadWorkspaceProfile(paths, pluginSettings = null) {
   const file = paths?.workspaceProfileFile;
   const legacy = readJson(file, {});
+  if (paths?.legacyIntegrationEnabled === false && legacy) delete legacy.localTools;
   const searchProfile = file ? readJson(path.join(path.dirname(file), 'workspace-profile.json'), {}) : {};
   return workspaceProfileWithSettings({
     ...legacy, ...Object.fromEntries(['searchIgnorePatterns', 'ignoreTitlePatterns']
