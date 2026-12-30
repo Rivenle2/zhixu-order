@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "zhixu-order",
   "name": "知序 · Zhixu Order",
-  "version": "1.4.45",
+  "version": "1.4.46",
   "icon": "assets/icon.png",
   "description": "AI 会话开多了，不用挨个翻。知序在 Orca 侧栏告诉你哪些等你处理、哪些还在跑、哪些在等别人，点一下就切过去。还能推迟会话、记灵感、搜历史聊天正文、查看上下文用量。会话记录只在本机读取，没有遥测。支持 macOS，界面为中文。 A session inbox for Orca: see which agent chats need you, which are still running and which are waiting on someone else. macOS only, Chinese UI.",
   "cover": {

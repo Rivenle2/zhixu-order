@@ -1224,6 +1224,31 @@ async function refreshBoard(){
   }
 }
 
+let wechatRetrying = false;
+
+async function retryWechatWatch(btn){
+  if (wechatRetrying || btn.disabled) return;
+  wechatRetrying = true;
+  btn.disabled = true;
+  btn.textContent = '核查中…';
+  try {
+    const res = await req('wechat.retry_watch');
+    if (res?.board) applyBoard(res.board);
+    if (res?.board?.ok && !res.board.alerts?.some(al => al.code === 'wechat_health')) {
+      toast('微信监听已恢复');
+    } else {
+      toast(res?.message || '仍未读通微信，请稍后再试');
+    }
+  } catch {
+    toast('重试失败，请稍后再试');
+  } finally {
+    wechatRetrying = false;
+    btn.disabled = false;
+    btn.textContent = '重试';
+    render();
+  }
+}
+
 function matchWsFilter(ws){
   if (wsFilter === '__all__') return true;
   if (wsFilter === '__current__') {
@@ -1550,9 +1575,11 @@ function renderNowSections(meList, toReviewList){
   for (const al of alerts) {
     const tone = al.level === 'bad' ? 'bad' : 'urgent';
     const lastCheck = al.lastOkAt ? ` · 上次核查 ${historyTime(al.lastOkAt, true)}` : '';
+    const wechat = al.code === 'wechat_health';
+    const retrying = wechat && wechatRetrying;
     alertsHtml += `<div class="meet-wall ${tone}" role="status">
       <div class="meet-wall-l"><span class="zm-dot ${tone === 'bad' ? 'bad' : 'warn'}">${I.dot}<span>${esc(al.text + lastCheck)}</span></span></div>
-      <button type="button" class="zm-btn xs" onclick="refreshBoard()">重试</button>
+      <button type="button" class="zm-btn xs" onclick="${wechat ? 'retryWechatWatch(this)' : 'refreshBoard()'}"${retrying ? ' disabled' : ''}>${retrying ? '核查中…' : '重试'}</button>
     </div>`;
   }
 

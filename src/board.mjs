@@ -188,20 +188,28 @@ export function isOpenWechatWait(wait) {
 
 function readWechatHealth(openWaits, watchState, health, now) {
   const waits = openWaits.filter(isOpenWechatWait);
-  const globalOkAt = realReadTime(health?.last_real_ok_at, now)
+  const shadowOkAt = realReadTime(health?.last_real_ok_at, now);
+  const globalOkAt = shadowOkAt
     || realReadTime(watchState.last_real_ok_at ?? watchState._last_real_ok_at, now);
   const checkedAt = wait => realReadTime(watchState[wait?.wait_id || wait?.id]?.last_real_ok_at, now) || globalOkAt;
   const times = waits.map(checkedAt);
-  const oldestOkAt = times.length ? times.reduce((oldest, at) => Math.min(oldest, at)) : 0;
+  const oldestWaitOkAt = times.length ? times.reduce((oldest, at) => Math.min(oldest, at)) : 0;
+  const oldestOkAt = shadowOkAt ? Math.min(oldestWaitOkAt, shadowOkAt) : oldestWaitOkAt;
   const latestOkAt = times.reduce((latest, at) => Math.max(latest, at), globalOkAt);
   let issue = '';
+  let alertLastOkAt = latestOkAt;
   if (waits.length) {
     if (Number(health?.gap_count) > 0) issue = '微信监听异常：检测到消息缺口';
     else if (health?.last_error) issue = '微信监听异常：最近一次核查失败';
-    else if (oldestOkAt && now - oldestOkAt > WECHAT_STALE_SEC) issue = '微信监听异常：已超 3 分钟未读通';
-    else if (!oldestOkAt) issue = '微信监听异常：尚无成功核查记录';
+    else if (oldestOkAt && now - oldestOkAt > WECHAT_STALE_SEC) {
+      issue = '微信监听异常：已超 3 分钟未读通';
+      alertLastOkAt = oldestOkAt;
+    } else if (!oldestOkAt) {
+      issue = '微信监听异常：尚无成功核查记录';
+      alertLastOkAt = 0;
+    }
   }
-  return { checkedAt, latestOkAt, issue, nextStaleAt: !issue && oldestOkAt ? oldestOkAt + WECHAT_STALE_SEC : 0 };
+  return { checkedAt, alertLastOkAt, issue, nextStaleAt: !issue && oldestOkAt ? oldestOkAt + WECHAT_STALE_SEC : 0 };
 }
 
 function waitWatchFields(wait, watchState, wechatHealth, waitUnbound = false) {
@@ -3501,7 +3509,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     nextAlarmMs = Math.min(nextAlarmMs, Math.max(1000, Math.ceil((wechatHealth.nextStaleAt - nowSec) * 1000) + 1));
   }
   if (wechatHealth.issue) {
-    alerts.push({ level: 'bad', code: 'wechat_health', text: wechatHealth.issue, lastOkAt: wechatHealth.latestOkAt });
+    alerts.push({ level: 'bad', code: 'wechat_health', text: wechatHealth.issue, lastOkAt: wechatHealth.alertLastOkAt });
   }
   const stopStatus = readJson(paths.replyWatchStopPath, null);
   const failedStops = new Set(Array.isArray(stopStatus?.failedWaitIds) ? stopStatus.failedWaitIds : []);

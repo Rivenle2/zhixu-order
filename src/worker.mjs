@@ -4318,7 +4318,53 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   });
 
   let wechatShadowTimer;
-  let shadowInFlight = false;
+  let shadowInFlight;
+  let replyWatchInitTimer;
+  let replyWatchInterval;
+  let replyWatchInFlight;
+  let wechatRetryInFlight;
+
+  function triggerReplyWatch(gen) {
+    if (!legacyIsCurrent(gen) || replyWatchInFlight || wechatRetryInFlight) return;
+    const tool = paths.replyWatchTool;
+    if (!tool || !fs.existsSync(tool)) return;
+    replyWatchInFlight = execFileAsync(PYTHON_BIN, ['-B', tool, 'run', '--if-due'], { timeout: 90_000 })
+      .catch(() => {})
+      .finally(() => { replyWatchInFlight = undefined; });
+  }
+
+  async function retryWechatWatch(gen) {
+    const tool = paths.replyWatchTool;
+    const canRun = () => legacyIsCurrent(gen) && tool && fs.existsSync(tool);
+    let retried = false;
+    let ok = true;
+    if (canRun()) {
+      await Promise.all([replyWatchInFlight, shadowInFlight]);
+      if (canRun()) {
+        retried = true;
+        const run = (args, timeout) => execFileAsync(PYTHON_BIN, ['-B', tool, ...args], { timeout })
+          .catch(() => ({ ok: false }));
+        let main = await run(['run', '--channel', 'wechat'], 30_000);
+        if (canRun() && !main.ok && Number.isInteger(main.code)) {
+          main = await run(['run'], 45_000);
+        }
+        const shadow = canRun() ? await run(['shadow-run'], 20_000) : null;
+        ok = main.ok && shadow?.ok === true;
+      }
+    }
+    const raw = await refreshFreshSnapshot('wechat.retry');
+    const board = (raw === lastSnapshot && lastDisplaySnapshot) || raw;
+    const message = ok ? '' : '仍未读通微信，请稍后再试';
+    return { ok, retried, board, message };
+  }
+
+  handlePanel('wechat.retry_watch', async () => {
+    if (!wechatRetryInFlight) {
+      wechatRetryInFlight = retryWechatWatch(integrationGen)
+        .finally(() => { wechatRetryInFlight = undefined; });
+    }
+    return wechatRetryInFlight;
+  });
 
   function startWechatShadow() {
     const gen = integrationGen;
@@ -4332,19 +4378,24 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
         orca.log?.('zhixu-order wechat heartbeat: write_failed');
       }
       const tool = paths.replyWatchTool;
-      if (!runShadow || !openWechatWaits || shadowInFlight || !tool || !fs.existsSync(tool)) return;
-      shadowInFlight = true;
-      void execFileAsync(PYTHON_BIN, ['-B', tool, 'shadow-run', '--if-due'], { timeout: 20_000 })
+      if (!runShadow || !openWechatWaits || shadowInFlight || wechatRetryInFlight || !tool || !fs.existsSync(tool)) return;
+      shadowInFlight = execFileAsync(PYTHON_BIN, ['-B', tool, 'shadow-run', '--if-due'], { timeout: 20_000 })
         .catch(() => {})
-        .finally(() => { shadowInFlight = false; });
+        .finally(() => { shadowInFlight = undefined; });
     };
     tick(false);
     wechatShadowTimer = setInterval(tick, 15_000);
+    replyWatchInitTimer = setTimeout(() => triggerReplyWatch(gen), 1_500);
+    replyWatchInterval = setInterval(() => triggerReplyWatch(gen), 60_000);
   }
 
   function stopWechatShadow() {
     clearInterval(wechatShadowTimer);
+    clearTimeout(replyWatchInitTimer);
+    clearInterval(replyWatchInterval);
     wechatShadowTimer = undefined;
+    replyWatchInitTimer = undefined;
+    replyWatchInterval = undefined;
   }
 
   async function applyIntegrationSettings() {
