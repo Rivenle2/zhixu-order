@@ -1,3 +1,5 @@
+import { AGENT_NAMES, normalizeAgentId } from './agent_identity.mjs';
+import { createNativeAgentIconReader } from './native_agent_icons.mjs';
 import {
   createLiveStatusRegistry, detectBidirectionalWorkspaceMismatches, enrichChatWithLiveStatus, extractStructuredSid,
 } from './live_status_registry.mjs';
@@ -313,10 +315,10 @@ export function buildFocusTitleCandidates(title, engine = '') {
   const t = String(title || '').trim();
   if (t && t !== '未命名会话') out.push(t);
   if (!t || t === '未命名会话') {
-    const e = String(engine || '').toLowerCase();
-    if (e.includes('codex')) out.push('Codex Chat');
-    else if (e.includes('claude')) out.push('Claude Chat');
-    else out.push('Antigravity Chat');
+    const id = normalizeAgentId(engine);
+    const name = Object.hasOwn(AGENT_NAMES, id) ? AGENT_NAMES[id]
+      : Object.values(AGENT_NAMES).find(label => normalizeAgentId(label) === id);
+    if (name) out.push(name + ' Chat');
   }
   return out;
 }
@@ -403,7 +405,7 @@ export async function searchHistoryPage(input, context, previous = null) {
   const { store, readIndex = readIndexedHistory, ...options } = context;
   const cliCursor = previous?.cliCursor || '';
   const [records, indexed, vault] = await Promise.all([
-    previous ? null : store.searchAllChats({ query, tokens, limit: Infinity }).catch(() => null),
+    previous ? null : store.searchAllChats({ query, tokens, limit: Infinity, agentDisplayNames: options.agentDisplayNames }).catch(() => null),
     !previous || cliCursor ? readIndex(query, sort, cliCursor).catch(() => ({ degraded: true, hits: [], cursor: '' })) : null,
     previous ? null : store.searchVaultIndex?.({ tokens, bodyFallback: false }).catch(() => null),
   ]);
@@ -604,7 +606,7 @@ export function mergeLiveAgents(chatSessions, terminalByPane, hostAgentsList) {
       orcaSessionId: `term-${tid}`,
       kind: 'terminal',
       source: 'host_agents_list',
-      agent: String(ha.agent || 'codex'),
+      agent: normalizeAgentId(ha.agent),
       state: String(ha.state || 'done'),
       mainAgentState: ha.mainAgent?.state || ha.state,
       mainAgentOutcome: ha.mainAgent?.outcome || '',
@@ -761,6 +763,7 @@ export function snapshotSignature(snap) {
   if (!snap || !snap.ok) return '';
   return JSON.stringify({
     updateNotice: snap.updateNotice,
+    agentIconsVersion: snap.agentIconsVersion || '',
     notifyConfig: snap.notifyConfig,
     recentNotified: snap.recentNotified,
     focusedSessionId: snap.focusedSessionId,
@@ -779,9 +782,10 @@ export function snapshotSignature(snap) {
       Boolean(t.aiSlow), Boolean(t.unverifiedReply), Boolean(t.hasNewReply),
       // 仅对当前焦点会话保留精确 ctxK，非焦点会话按 10k 分桶避免后台工具调用引发整栏抖动
       t.isExactTab ? t.ctxK : Math.floor((t.ctxK || 0) / 10),
+      t.agent, t.selectedAgent, t.engine, t.selectedEngine, Boolean(t.ctxK > 0),
       t.ctxMax, t.isFocused, t.isExactTab, Boolean(t.tabClosed), Boolean(t.isBlank), Number(t.tabIndex) || 0,
     ]),
-    archived: (snap.archivedSessions || []).map((a) => [a.id, a.title, a.providerTitle || '', a.archivedAt, a.source, a.stillOpen]),
+    archived: (snap.archivedSessions || []).map((a) => [a.id, a.title, a.providerTitle || '', a.archivedAt, a.source, a.stillOpen, a.agent, a.selectedAgent, a.engine, a.selectedEngine]),
     notes: snap.notes,
     doneNotes: snap.doneNotes,
     hasDueIdeas: Boolean(snap.hasDueIdeas),
@@ -1684,7 +1688,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     const recentNotified = readyFlashSnapshot();
     if (lastSnapshot) lastSnapshot.recentNotified = recentNotified;
     if (lastDisplaySnapshot) {
-      lastDisplaySnapshot = { ...lastDisplaySnapshot, recentNotified };
+      lastDisplaySnapshot = { ...lastDisplaySnapshot, recentNotified, snapshotSeq: ++snapshotSeq };
       try {
         const signature = snapshotSignature(lastDisplaySnapshot);
         orca.panels.post('board.updated', lastDisplaySnapshot);
@@ -1724,12 +1728,16 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   let alarmTimer = null;
   let debounceTimer = null;
   let debounceDueAt = 0;
+  let debounceStartedAt = 0;
   let queuedForcePost = false;
   let inFlight = null;
   const refreshContext = new AsyncLocalStorage();
   let pendingRefresh = false;
   let pendingForcePost = false;
   let lastSnapshot = null;
+  let snapshotSeq = Date.now() * 1000;
+  const readAgentIcons = createNativeAgentIconReader({ orcaBin: process.env.ORCA_BIN || ORCA_BIN });
+  let agentIconPack = readAgentIcons();
   const waitBindCandidates = new Map();
   const wechatOperations = new Map();
 
@@ -2011,7 +2019,8 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   function scheduleDebouncedRefresh(reason, delayMs = 140, { shorten = false, forcePost = false, priority = false } = {}) {
     if (forcePost) queuedForcePost = true;
     const now = Date.now();
-    const targetDue = now + delayMs;
+    if (!debounceTimer) debounceStartedAt = now;
+    const targetDue = Math.min(now + delayMs, debounceStartedAt + 500);
     if (debounceTimer) {
       // 双库关标签微屏障等待期：绝不让后到的 120ms/140ms 事件把 30ms 对齐探针往后推迟
       if ((tabCloseAlign.batchStartedAt > 0 || reviewFlow.state === 'ACTIVE') && targetDue > debounceDueAt && !forcePost) {
@@ -2315,7 +2324,9 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     const pluginSettings = await readWorkspaceSettings(orca, manifest, await storedSettings);
     if (!integrationIsCurrent(gen)) return null;
     profile = loadWorkspaceProfile(paths);
+    const nextAgentIconPack = readAgentIcons();
     const snapInput = {
+      agentDisplayNames: nextAgentIconPack.labels,
       workspaceProfile: profile,
       pluginSettings,
       liveAgents,
@@ -2370,6 +2381,9 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       snap.updateNotice = updates.notice;
       snap.notifyConfig = notifyConfig;
       snap.recentNotified = readyFlashSnapshot();
+      agentIconPack = nextAgentIconPack;
+      snap.agentIconsVersion = agentIconPack.version;
+      snap.snapshotSeq = ++snapshotSeq;
       lastSnapshot = snap;
       readyTaskEdits.clear();
       let reviewPlan;
@@ -2788,9 +2802,10 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   // 注册面板请求处理器
-  handlePanel('board.get', async () => {
+  handlePanel('zhixu.agent_icons', async () => agentIconPack);
+  handlePanel('board.get', async ({ reason } = {}) => {
     // 同一轮采集也可能有面板主动拉取，避免用原始相邻页覆盖刚推送的首帧。
-    const raw = (await requestRefresh('panel.get', true)) || lastSnapshot;
+    const raw = (await requestRefresh('panel.get', reason !== 'visible')) || lastSnapshot;
     const snap = (raw === lastSnapshot && lastDisplaySnapshot) || raw
       || { ok: false, tasks: [], archivedSessions: [], meetings: [], candidates: [], notes: [], doneNotes: [],
         hasDueIdeas: false, dueIdeaCount: 0, deadlineSoonIdeaCount: 0, deadlineOverdueIdeaCount: 0,
@@ -4017,7 +4032,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       }
     }
     return {
-      store, activeTaskKeys, activeNativeIds, workspaces: [...workspaceRegistry.byId.values()], registry: workspaceRegistry,
+      store, activeTaskKeys, activeNativeIds, agentDisplayNames: agentIconPack.labels, workspaces: [...workspaceRegistry.byId.values()], registry: workspaceRegistry,
       extraIgnorePatterns: searchIgnorePatterns(profile),
       excludeWorkerBySid: (sid, item) => !activeTaskKeys.has('orca_' + sid) &&
         excluded({ ...item, sessionId: sid, nativeId: item.nativeId || item.sessionId }),

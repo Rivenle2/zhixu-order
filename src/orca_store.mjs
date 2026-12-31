@@ -1,3 +1,4 @@
+import { engineLabels, normalizeAgentId, sessionAgents } from './agent_identity.mjs';
 import { extractSearchSnippet, scoreTextMatch, tokenizeQuery } from './search.mjs';
 import { sameWorkspace } from './workspace_id.mjs';
 /**
@@ -202,14 +203,13 @@ function searchSessionRecord(row) {
   const tsMs = Math.max(Number(rec.updatedAt || 0) || 0, Number(rec.lastTurn?.at || 0) || 0);
   const wsId = String(rec.location?.workspaceId || '');
   const wsPath = sessionWsPath(wsId, rec);
-  const provider = String(rec.provider || 'antigravity').toLowerCase();
   const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
   const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
   return {
     sessionId: sid,
     nativeId: String(row.adopted_native_id || chainNativeId || ''),
     nativeIds: sessionNativeIds(row.adopted_native_id, rec),
-    agent: provider,
+    ...sessionAgents(rec),
     title,
     providerTitle,
     workspaceId: wsId,
@@ -252,7 +252,7 @@ function sessionLookupResult(row) {
     workspaceId,
     wsPath,
     isBot: isBotRecord(rec, wsPath),
-    agent: String(rec.provider || 'antigravity').toLowerCase(),
+    ...sessionAgents(rec),
     isOpen: Boolean(row.is_open),
   };
 }
@@ -873,7 +873,6 @@ export class OrcaNativeStore {
           cacheMisses += 1;
         }
 
-        const provider = String(rec.provider || 'antigravity').toLowerCase();
         const worktreeId = String(rec.location?.workspaceId || row.workspace_id || '');
         const { title, providerTitle } = sessionTitles(rec);
         const createdAtSec = normalizeSec(rec.createdAt);
@@ -892,7 +891,7 @@ export class OrcaNativeStore {
           nativeIds: sessionNativeIds(row.adopted_native_id, rec),
           kind: 'chat',
           source: 'orca_db',
-          agent: provider,
+          ...sessionAgents(rec),
           worktreeId,
           workspaceId: worktreeId,
           isBot: isBotRecord(rec, sessionWsPath(worktreeId, rec)),
@@ -1532,7 +1531,7 @@ export class OrcaNativeStore {
     }
   }
 
-  async searchAllChats({ query = '', tokens = tokenizeQuery(query), limit = 60 } = {}) {
+  async searchAllChats({ query = '', tokens = tokenizeQuery(query), limit = 60, agentDisplayNames } = {}) {
     const schema = await this.ensureChatSchema();
     const allRenamedById = new Map();
     if (!schema.ok) return { ok: false, sessions: [], allRenamedById };
@@ -1552,7 +1551,11 @@ export class OrcaNativeStore {
           if (id) allRenamedById.set(id.toLowerCase(), session);
         }
         if (session.background || !session.title) continue;
-        const score = scoreTextMatch({ ...session, summary: session.lastAssistantMessage }, tokens, query);
+        const score = scoreTextMatch({
+          ...session, summary: session.lastAssistantMessage,
+          engine: engineLabels(session.agent, agentDisplayNames)[0],
+          selectedEngine: engineLabels(session.selectedAgent, agentDisplayNames)[0],
+        }, tokens, query);
         if (score) matches.push({ session, score });
       }
       matches.sort((a, b) => b.score - a.score || b.session.updatedAt - a.session.updatedAt);
@@ -1677,7 +1680,6 @@ export class OrcaNativeStore {
         const updatedMs = Math.max(Number(rec.updatedAt || 0) || 0, Number(lastTurn.at || 0) || 0, lastActivityAtSec * 1000);
         const wsId = String(rec.location?.workspaceId || row.workspace_id || '');
         const wsPath = sessionWsPath(wsId, rec);
-        const provider = String(rec.provider || 'antigravity').toLowerCase();
         const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
         const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
         // 优先用 journal_items 里的完整正文，避免 lastTurn.reply 200 字截断丢失末行「下一步：无」或「截止」
@@ -1687,7 +1689,7 @@ export class OrcaNativeStore {
           orcaSessionId: sid,
           nativeId: String(row.adopted_native_id || chainNativeId || ''),
           nativeIds: sessionNativeIds(row.adopted_native_id, rec),
-          agent: provider,
+          ...sessionAgents(rec),
           title,
           providerTitle,
           workspaceId: wsId,
@@ -1757,7 +1759,6 @@ export class OrcaNativeStore {
         if (pendingCardCnt === 0 && updatedMs < cutoffMs) continue;
         const wsId = String(rec.location?.workspaceId || row.workspace_id || '');
         const wsPath = sessionWsPath(wsId, rec);
-        const provider = String(rec.provider || 'antigravity').toLowerCase();
         const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
         const chainNativeId = chain.length ? String(chain[chain.length - 1]?.handle?.nativeId || '') : '';
         const detail = await this._readSessionJournalDetail(sid, row.epoch, schema);
@@ -1766,7 +1767,7 @@ export class OrcaNativeStore {
           orcaSessionId: sid,
           nativeId: String(row.adopted_native_id || chainNativeId || ''),
           nativeIds: sessionNativeIds(row.adopted_native_id, rec),
-          agent: provider,
+          ...sessionAgents(rec),
           title,
           providerTitle,
           workspaceId: wsId,
@@ -1873,7 +1874,8 @@ export function partitionStructuredChatsByOpenTabs(chatSessions, profileFocus, n
         sessionId: sid,
         nativeId: String(s.nativeId || ''),
         nativeIds: s.nativeIds || [],
-        agent: String(s.agent || 'antigravity'),
+        agent: normalizeAgentId(s.agent),
+        selectedAgent: normalizeAgentId(s.selectedAgent) || normalizeAgentId(s.agent),
         title: String(s.title || ''),
         workspaceId: String(s.workspaceId || s.worktreeId || ''),
         isBot: Boolean(s.isBot),

@@ -1,3 +1,4 @@
+import { engineLabels, normalizeAgentId } from './agent_identity.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { sameWorkspace } from './workspace_id.mjs';
@@ -49,7 +50,7 @@ export function scoreTextMatch(fields, tokens, rawQuery) {
   if (!tokens.length) return 0;
   const title = normalizeSearchText(fields.title);
   const original = normalizeSearchText(fields.providerTitle);
-  const summary = [fields.summary, fields.waitPerson, fields.ws, fields.wsPath, fields.agent].map(normalizeSearchText);
+  const summary = [fields.summary, fields.waitPerson, fields.ws, fields.wsPath, fields.agent, fields.engine, fields.selectedAgent, fields.selectedEngine].map(normalizeSearchText);
   const snippet = normalizeSearchText(fields.snippet);
   const matched = group => tokens.every(token => group.some(value => value.includes(token)));
   if (!matched([title, original, ...summary, snippet])) return 0;
@@ -121,7 +122,7 @@ export function searchIdentityKeys(item) {
 export function mergeAndRankSearchResults({
   records = [], hits = [], allRenamedById = new Map(), activeTaskKeys = new Set(), activeNativeIds = new Map(),
   query = '', tokens = tokenizeQuery(query), sort = 'relevance', workspaces = [], extraIgnorePatterns = [],
-  excludeWorkerBySid, wsFilter, wsPath, registry, now = Date.now() / 1000,
+  excludeWorkerBySid, wsFilter, wsPath, registry, agentDisplayNames, now = Date.now() / 1000,
 } = {}) {
   const wsByPath = new Map(workspaces.filter(ws => ws.path).map(ws => [cleanPath(ws.path), ws]));
   const byIdentity = new Map();
@@ -140,7 +141,8 @@ export function mergeAndRankSearchResults({
       || resolveWorkspaceForCwd(cwd, wsByPath, workspaces);
     const title = record?.title || item.title || '';
     const providerTitle = record?.providerTitle || (item.title !== title ? item.title : '') || '';
-    const agent = String(item.agent || record?.agent || '').toLowerCase();
+    const agent = normalizeAgentId(record?.agent ?? item.structuredSession?.agent ?? item.agent);
+    const selectedAgent = normalizeAgentId(record?.selectedAgent ?? item.structuredSession?.selectedAgent) || agent;
     const archivedAt = Math.max(timeSeconds(item.updatedAt), timeSeconds(record?.updatedAt));
     const id = 'orca_' + (structuredSessionId || sessionId);
     const workspaceId = ws?.id || knownWorkspace;
@@ -150,7 +152,8 @@ export function mergeAndRankSearchResults({
     const row = {
       id, structuredSessionId, sessionId, nativeIds: record?.nativeIds || [], workspaceId,
       wsPath: ws?.path || cwd, cwd, ws: path.basename(mainRepoPath(ws?.path || cwd)), title, providerTitle,
-      agent, engine: ({ codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' })[agent] || agent,
+      agent, engine: engineLabels(agent, agentDisplayNames)[0],
+      selectedAgent, selectedEngine: engineLabels(selectedAgent, agentDisplayNames)[0],
       archivedAt, snippet, role: evidence.role || (snippet ? 'assistant' : ''), timestamp: evidence.timestamp || '',
       source: 'closed', sourceLabel: '已关闭标签', resumeCommand: item.resumeCommand || '',
       canResume: Boolean(workspaceId && (structuredSessionId || ['codex', 'claude'].includes(agent))),

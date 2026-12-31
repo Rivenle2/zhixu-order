@@ -1,3 +1,4 @@
+import { normalizeAgentId } from './agent_identity.mjs';
 import { createWorkspaceRegistry, sameWorkspace } from './workspace_id.mjs';
 
 export function extractStructuredSid(paneKey) {
@@ -39,7 +40,7 @@ export function createLiveStatusRegistry() {
     if (!tid) return;
     terminalByPane.set(status.paneKey || tid, {
       ...status, seq: ++eventSeq, orcaSessionId: `term-${tid}`,
-      kind: 'terminal', source: 'agent_status_event', agent: String(ev.agent || 'codex'),
+      kind: 'terminal', source: 'agent_status_event', agent: normalizeAgentId(ev.agent),
       worktreeId: String(ev.workspaceListId || ev.workspaceId || ''),
       terminalId: tid, title: String(ev.title || '终端会话'), updatedAt: receivedAtMs,
       nativeState: status.state, nativeStateStartedAtSec: status.startedAtSec,

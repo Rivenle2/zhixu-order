@@ -1,3 +1,4 @@
+import { engineLabels as labelsForAgent, normalizeAgentId } from './agent_identity.mjs';
 import { normalizeStoredReadyNotify, resolveTaskReadyNotify } from './ready_notify.mjs';
 import { isOrcaBotSession as isBotSession, isSearchNoiseSession, resolveWorkspaceForCwd, searchIgnorePatterns } from './search.mjs';
 import { normalizeWorkspacePath, sameWorkspace } from './workspace_id.mjs';
@@ -1496,13 +1497,6 @@ function isSettledPhase(phase, holds) {
   return phase === LIVE_PHASE.QUIET || (phase === LIVE_PHASE.HELD && !hasWorkingBackground(holds));
 }
 
-function engineLabels(agentKind) {
-  const k = String(agentKind || 'antigravity').toLowerCase();
-  if (k.includes('codex')) return ['Codex', 'Codex', 'codex'];
-  if (k.includes('claude')) return ['Claude', 'Claude', 'claude'];
-  return ['Antigravity', 'AGY', 'antigravity'];
-}
-
 function extractPathFromWsId(wsId, wsById) {
   return normalizeWorkspacePath(wsId, wsById?.get?.(wsId)?.path);
 }
@@ -1612,7 +1606,7 @@ function linkHtmlSession(tasks, archivedByKey, browserUrl, lookup) {
     title: archived?.title || lookup.title || '未命名会话',
     workspaceId: archived?.workspaceId || lookup.workspaceId || '',
     wsPath: archived?.wsPath || lookup.wsPath || '',
-    agent: archived?.agent || lookup.agent || 'antigravity',
+    agent: archived?.agent || lookup.agent || '',
     engine: archived?.engine || lookup.engine || '',
     tabId: '',
     tabClosed: true,
@@ -1630,6 +1624,7 @@ export function userReadyNotifyPref(user, id) {
 }
 
 export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
+  const engineLabels = (agent) => labelsForAgent(agent, payload.agentDisplayNames);
   const profile = payload.workspaceProfile == null
     ? loadWorkspaceProfile(paths, payload.pluginSettings)
     : workspaceProfileWithSettings(payload.workspaceProfile, payload.pluginSettings);
@@ -1884,7 +1879,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || fallbackUpdatedSec;
     const lastSequence = Number(ag.effectiveSequence ?? ag.lastSequence) || 0;
 
-    liveByKey.set(key, { key, sessionId: sid, title, ws: wsName, workspaceId: officialWsId, engine: engineLabel, updatedAt: convAtSec });
+    liveByKey.set(key, { key, sessionId: sid, title, ws: wsName, workspaceId: officialWsId, agent: agentNorm, engine: engineLabel, updatedAt: convAtSec });
 
     const nativeId = String(ag.nativeId || '');
     const structured = ag.source === 'orca_db' || ag.kind === 'chat';
@@ -2020,7 +2015,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const ctxK = contextTokens > 0 ? Math.round(contextTokens / 1000) : 0;
     const ctxMax = windowTokens > 0 ? Math.min(Math.round(windowTokens / 1000), 1000) : Math.trunc(CONTEXT_MAX_TOKENS / 1000);
 
-    const heatSec = HEAT_WINDOW_SEC[agentNorm] || 300;
+    const heatSec = Object.hasOwn(HEAT_WINDOW_SEC, agentNorm) ? HEAT_WINDOW_SEC[agentNorm] : 300;
     const elapsedSinceUpdate = Math.max(0, nowSec - convAtSec);
     const cacheLeftMin = elapsedSinceUpdate < heatSec ? Math.max(0, Math.floor((heatSec - elapsedSinceUpdate) / 60)) : 0;
     if (elapsedSinceUpdate < heatSec) {
@@ -3340,7 +3335,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     );
     const officialWsId = String(wsObj.id || rawWsId);
     const wsPath = String(wsObj.path || wsPathFromId || closedInfo?.wsPath || searchHit?.cwd || '');
-    const [engLabel, , engNorm] = engineLabels(rec.engine || liveInfo?.engine || closedInfo?.agent || searchHit?.agent);
+    const [engLabel, , engNorm] = engineLabels(liveInfo?.agent || closedInfo?.agent || searchHit?.agent || rec.agent || rec.engine);
     const nativeId = String(rec.nativeId || liveInfo?.nativeId || closedInfo?.nativeId || searchHit?.sessionId || '');
     const hasStructured = Boolean(sid && !sid.startsWith('term-'));
     archivedByKey.set(key, {
@@ -3439,8 +3434,11 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   // 每个分组都按同一结构化会话编号取别名，不按展示名关联，也不写回用户意图。
   for (const row of [...tasks, ...archivedByKey.values()]) {
     const sid = row.structuredSessionId ?? row.sessionId;
+    const evidence = sid ? sessionEvidence.get(sid.toLowerCase()) : null;
+    row.selectedAgent = normalizeAgentId(evidence?.selectedAgent) || row.agent;
+    row.selectedEngine = row.selectedAgent === row.agent ? row.engine : engineLabels(row.selectedAgent)[0];
     if (!sid) continue;
-    const providerTitle = sessionEvidence.get(sid.toLowerCase())?.providerTitle || searchByStructSid.get(sid)?.title;
+    const providerTitle = evidence?.providerTitle || searchByStructSid.get(sid)?.title;
     if (providerTitle && providerTitle !== row.title) row.providerTitle = providerTitle;
   }
 

@@ -88,7 +88,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 [hidden]{display:none!important}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:8px}
 
-.ico{width:14px;height:14px;flex:none;display:inline-block;vertical-align:middle;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.ico{width:14px;height:14px;flex:none;display:inline-block;vertical-align:middle}
+.ico:not(:where(.agent-ico)){stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
 .ico.xs{width:13px;height:13px}
 .ico.xxs{width:11.5px;height:11.5px}
 .ico.solid{fill:currentColor;stroke:none}
@@ -382,6 +383,10 @@ button.ctx-chip-btn:hover{background:var(--fill);color:var(--ink)}
 button.ctx-chip-btn.warn:hover{background:var(--warn-soft);color:var(--warn)}
 button.ctx-chip-btn.bad:hover{background:var(--bad-soft);color:var(--bad)}
 button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:var(--accent-text)}
+button.ctx-chip-btn.warn[aria-expanded="true"]{background:var(--warn-soft);color:var(--warn)}
+button.ctx-chip-btn.bad[aria-expanded="true"]{background:var(--bad-soft);color:var(--bad)}
+svg.agent-ico{border-radius:2px}
+.agent-ico-img{width:11.5px;height:11.5px;object-fit:contain;border-radius:2px;filter:grayscale(1);opacity:.78;flex:none}
 
 .task-exp-btn{
   width:22px;height:22px;flex:none;padding:0;border:0;border-radius:7px;background:transparent;
@@ -1207,10 +1212,32 @@ async function req(name, input = {}){
   return { ok: false };
 }
 
+let agentIconPack = null;
+let loadingAgentIconsVersion = '';
+let lastSnapshotSeq = 0;
+
+async function loadAgentIcons(version){
+  if (!version || version === 'none' || agentIconPack?.version === version || loadingAgentIconsVersion === version) return;
+  loadingAgentIconsVersion = version;
+  try {
+    const pack = await req('zhixu.agent_icons');
+    if (pack?.ok && pack.version === board.agentIconsVersion) {
+      agentIconPack = pack;
+      render();
+    }
+  } catch {
+    // The current snapshot can still display the agent's initial.
+  } finally {
+    if (loadingAgentIconsVersion === version) loadingAgentIconsVersion = '';
+  }
+}
+
 function applyBoard(snap){
-  if (!snap || !snap.ok) return;
+  if (!snap?.ok || (snap.snapshotSeq || 0) < lastSnapshotSeq) return;
+  lastSnapshotSeq = snap.snapshotSeq || 0;
   const nextTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
   board = snap;
+  void loadAgentIcons(snap.agentIconsVersion);
   const prevActive = activeTaskId;
   if (pendingFocus && (Date.now() - pendingFocus.at >= 3500 || snap.focusedSessionId === pendingFocus.id
       || (focusInFlight?.seq !== pendingFocus.seq
@@ -1262,13 +1289,13 @@ function consumeCtxOpen(targetId, nonce = 0){
   renderPortalMenu(true);
 }
 
-async function refreshBoard(){
+async function refreshBoard(reason){
   if (!window.orca?.plugin?.request) return;
   try {
-    const res = await req('board.get');
+    const res = await req('board.get', reason === 'visible' ? { reason } : {});
     applyBoard(res);
   } catch (err) {
-    toast('刷新失败：' + (err?.message || err));
+    if (reason !== 'visible') toast('刷新失败：' + (err?.message || err));
   }
 }
 
@@ -2072,7 +2099,7 @@ function searchFooter(state, place){
 }
 
 function matchesArchiveQuery(item, query){
-  return searchMatches(query, item.title, item.providerTitle, item.ws, item.wsPath, item.engine);
+  return searchMatches(query, item.title, item.providerTitle, item.ws, item.wsPath, item.engine, item.selectedEngine, item.selectedAgent);
 }
 
 function matchingArchiveRows(state, query, scope){
@@ -2132,7 +2159,7 @@ function renderSearchResults(){
   const scope = searchWorkspaceFilter();
   const q = searchQ.trim();
   const tasks = (board.tasks || []).filter(t => matchesItemWorkspace(t, scope) && (deepSearch.activeSnippets[t.id] ||
-    searchMatches(q, t.title, t.providerTitle, t.next, t.ws, t.wsPath, t.waitPerson, t.due, t.engine)));
+    searchMatches(q, t.title, t.providerTitle, t.next, t.ws, t.wsPath, t.waitPerson, t.due, t.engine, t.selectedEngine, t.selectedAgent)));
   const findIdeas = notes => notes.filter(n => matchesItemWorkspace(n, scope) && searchMatches(q, n.text, n.context, n.wsName, n.folder, n.dueLabel));
   const ideas = findIdeas(board.notes || []);
   const doneIdeas = q ? findIdeas(board.doneNotes || []) : [];
@@ -2618,13 +2645,47 @@ function renderIdeaModalList(){
   renderIdeaPickerMenu();
 }
 
+function agentInitialBadge(letter){
+  return `<svg class="ico xxs agent-ico" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><rect width="14" height="14" rx="3" fill-opacity=".2"/><text x="7" y="10.5" text-anchor="middle" font-size="8.5" font-weight="700" font-family="system-ui, sans-serif">${esc(letter)}</text></svg>`;
+}
+
+function onAgentIconErr(img){
+  img.outerHTML = agentInitialBadge(img.dataset.initial);
+}
+
+function renderAgentIcon(agentId, fallbackLabel){
+  const id = typeof agentId === 'string' ? agentId.trim().toLowerCase() : '';
+  if (!id) return I.layers;
+  const pack = agentIconPack?.version === board.agentIconsVersion ? agentIconPack : null;
+  const canonical = pack?.aliases && Object.hasOwn(pack.aliases, id) ? pack.aliases[id] : id;
+  const icon = pack?.icons && Object.hasOwn(pack.icons, canonical) ? pack.icons[canonical] : null;
+  const letter = [...(fallbackLabel || id)][0].toUpperCase();
+  if (icon?.kind === 'svg') {
+    // The worker constructs these elements from allowlisted SVG tags and attributes.
+    return `<svg class="ico xxs agent-ico" viewBox="${esc(icon.viewBox)}" aria-hidden="true"${icon.attrs}>${icon.content}</svg>`;
+  }
+  if (icon?.kind === 'img' && /^data:image\/(?:png|webp|svg\+xml);base64,[A-Za-z0-9+/]+=*$/.test(icon.src)) {
+    return `<img class="agent-ico agent-ico-img" src="${icon.src}" width="12" height="12" alt="" aria-hidden="true" data-initial="${esc(letter)}" onerror="onAgentIconErr(this)">`;
+  }
+  return agentInitialBadge(letter);
+}
+
+function ctxAgentDiffers(t){
+  return Boolean(t.selectedAgent && t.agent && t.selectedAgent !== t.agent);
+}
+
 function renderCtxChipBtn(t, place){
   if (!(t.ctxK > 0)) return '';
   const cls = ctxTone(t);
   const key = `${t.id}:ctxpop:${place}`;
   const isOpen = openMenu && openMenu.kind === 'ctxpop' && openMenu.triggerKey === key;
   const label = place === 'drawer' ? `<span><b>${t.ctxK}k</b>/${fmtMaxK(t.ctxMax)}${t.compacted ? ' · 已压缩' : ''}</span>` : `${t.ctxK}k`;
-  return `<button type="button" class="ctx-chip ctx-chip-btn ${cls}" data-pop-trigger="${esc(key)}" aria-expanded="${isOpen}" title="查看上下文用量与压缩选项" onclick="event.stopPropagation();toggleCtxPopover('${esc(t.id)}','${esc(key)}')">${I.layers}${label}</button>`;
+  const selectedName = t.selectedEngine || t.engine;
+  const action = '查看上下文用量与压缩选项';
+  const hint = ctxAgentDiffers(t)
+    ? `已选 ${selectedName}，当前用量来自 ${t.engine} · ${action}`
+    : (selectedName ? selectedName + ' · ' : '') + action;
+  return `<button type="button" class="ctx-chip ctx-chip-btn ${cls}" data-pop-trigger="${esc(key)}" aria-expanded="${isOpen}" title="${esc(hint)}" aria-label="${esc(hint)}" onclick="event.stopPropagation();toggleCtxPopover('${esc(t.id)}','${esc(key)}')">${renderAgentIcon(t.selectedAgent || t.agent, selectedName)}${label}</button>`;
 }
 
 function renderClosedHistory(a, query = ''){
@@ -2682,7 +2743,9 @@ function renderDrawer(t){
     infoParts.push(renderCtxChipBtn(t, 'drawer'));
     infoParts.push(`<span class="cur-heat ${liveHeat > 0 ? 'warm' : ''}" data-heat-exp="${t.cacheExpiresAt || 0}">${liveHeat > 0 ? `${I.flame}热窗 ${liveHeat}分` : `${I.snow}已冷却`}</span>`);
   }
-  if (t.engine && (infoParts.length || (t.due && !t.tabClosed))) {
+  if (t.ctxK > 0 && ctxAgentDiffers(t)) {
+    infoParts.push(`<span style="color:var(--faint)">当前用量来自 ${esc(t.engine)}</span>`);
+  } else if (!(t.ctxK > 0) && t.engine && t.due && !t.tabClosed) {
     infoParts.push(`<span style="color:var(--faint)">${esc(t.engine)}</span>`);
   }
   if (t.due && !t.tabClosed) infoParts.push(`<span style="color:var(--warn);font-weight:500">截止 ${esc(t.due)}</span>`);
@@ -2729,7 +2792,7 @@ function renderBlankItem(t){
     other.isBlank && other.id !== t.id && (other.workspaceId || other.wsPath || other.ws) === wsKey);
   const shortWs = String(t.ws || '').split('/').pop();
   const ts = Number(t.createdAtSec) || Number(t.updatedAt) || 0;
-  const meta = `${t.engine || 'Antigravity'}${sameWsDup ? ` · 标签 #${t.tabIndex}` : ''} · 不需要可直接关`;
+  const meta = [t.selectedEngine || t.engine, sameWsDup ? `标签 #${t.tabIndex}` : '', '不需要可直接关'].filter(Boolean).join(' · ');
   const metaRight = [
     shortWs ? `<span class="ws-muted">${esc(shortWs)}</span>` : '',
     ts ? `<span data-rel-ts="${ts}" data-rel-compact>${esc(relTimeCompact(ts))}</span>` : '',
@@ -2967,7 +3030,7 @@ function buildPortalMenuHtml(menuState){
         <span class="cur-heat ${liveHeat > 0 ? 'warm' : ''}">${liveHeat > 0 ? `${I.flame}热窗剩 ${liveHeat} 分` : `${I.snow}已冷却`}</span>
       </div>
       <div class="ctx-bar"><i style="--tone:var(--${tone});--usage:${pct}%"></i></div>
-      <div class="ctx-pop-sub"><span>占上限 ${pct}%</span><span>${esc(t.engine)}</span></div>
+      <div class="ctx-pop-sub"><span>占上限 ${pct}%</span><span>${esc(ctxAgentDiffers(t) ? `已选 ${t.selectedEngine} · 当前用量来自 ${t.engine}` : t.engine || t.selectedEngine)}</span></div>
       <div class="ctx-pop-note">${esc(note)}</div>
       <button type="button" class="zm-btn sm ${disabled ? '' : 'pri'}" style="width:100%" ${disabled ? 'disabled' : ''} onclick="doCompact('${eid}')">${I.compress}${btnText}</button>
     </div>`;
@@ -4303,6 +4366,15 @@ setInterval(() => {
 }, 60_000);
 
 if (window.orca) {
+  let visibleRefreshTimer;
+  const refreshVisibleBoard = () => {
+    clearTimeout(visibleRefreshTimer);
+    if (document.visibilityState === 'visible') {
+      visibleRefreshTimer = setTimeout(() => void refreshBoard('visible'), 75);
+    }
+  };
+  document.addEventListener('visibilitychange', refreshVisibleBoard);
+  window.addEventListener('focus', refreshVisibleBoard);
   window.orca.on?.('theme', theme => {
     const isDark = theme?.colorScheme === 'dark' || document.documentElement.classList.contains('dark');
     document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
