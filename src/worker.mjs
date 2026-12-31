@@ -36,7 +36,7 @@ import {
   withUserLock,
 } from './board.mjs';
 import { createOrcaDbPaths, extractSessionHintsFromHtmlUrl, extractSessionIdFromTabId, OrcaNativeStore, partitionStructuredChatsByOpenTabs } from './orca_store.mjs';
-import { createReadyNotifyTracker, normalizeReadyNotifyMode } from './ready_notify.mjs';
+import { createReadyNotifyTracker, isAutoStrongReadyTask, normalizeReadyNotifyMode } from './ready_notify.mjs';
 import { LIVE_PHASE } from './state_machine.mjs';
 import { createHtmlTabAutoCloser } from './html_tab_cleanup.mjs';
 import { defaultFocusSocketPath, startFocusBridge } from './focus_bridge.mjs';
@@ -770,7 +770,7 @@ export function snapshotSignature(snap) {
     alerts: snap.alerts,
     tasks: (snap.tasks || []).map((t) => [
       t.id, t.title, t.providerTitle || '', t.seg, t.phase, t.phaseReason, t.pendingCardKind, t.pendingCardCount, t.activeWorkerCount || 0,
-      t.pinned, t.readyNotify, t.star, t.zap, t.due, t.next, t.eta,
+      t.pinned, t.readyNotify, Boolean(t.readyNotifyAuto), t.star, t.zap, t.due, t.next, t.eta,
       t.seg === 'closing' ? Boolean(t.seen) : false,
       t.compacted, t.waitChat, t.waitCheckedAt, t.waitWatchIssue, t.waitUnbound, t.waitBindCandidates,
       Boolean(t.aiSlow), Boolean(t.unverifiedReply), Boolean(t.hasNewReply),
@@ -4184,9 +4184,15 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   for (const act of directActions) {
     handlePanel(`zhixu.${act}`, async (input = {}) => {
       const wm = input.id ? (input.watermark || findTaskWatermark(input.id)) : null;
+      const changesReadyNotify = act === 'set_ready_notify' || act === 'toggle_ready_notify';
+      const data = wm ? { ...input, watermark: wm } : { ...input };
+      if (changesReadyNotify) {
+        const currentTask = lastSnapshot?.tasks?.find(t => t.id === input.id);
+        data.autoStrong = isAutoStrongReadyTask(currentTask);
+      }
       try {
-        const r = mutateUserAction(paths, act, wm ? { ...input, watermark: wm } : input);
-        if (r.ok && (act === 'set_ready_notify' || act === 'toggle_ready_notify')) {
+        const r = mutateUserAction(paths, act, data);
+        if (r.ok && changesReadyNotify) {
           if (!(r.readyNotify === 'strong' || r.notifyOnReady)) cancelReadyFollowup(input.id);
           await refreshFreshSnapshot(act);
         } else {

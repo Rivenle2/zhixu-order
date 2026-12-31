@@ -1,4 +1,4 @@
-import { normalizeTaskReadyNotify } from './ready_notify.mjs';
+import { normalizeStoredReadyNotify, resolveTaskReadyNotify } from './ready_notify.mjs';
 import { isOrcaBotSession as isBotSession, isSearchNoiseSession, resolveWorkspaceForCwd, searchIgnorePatterns } from './search.mjs';
 import { normalizeWorkspacePath, sameWorkspace } from './workspace_id.mjs';
 /**
@@ -1552,8 +1552,8 @@ function linkHtmlSession(tasks, archivedByKey, browserUrl, lookup) {
   };
 }
 
-function userReadyNotify(user, id) {
-  const mode = normalizeTaskReadyNotify(user?.ready_notify_mode?.[id]);
+function userReadyNotifyPref(user, id) {
+  const mode = normalizeStoredReadyNotify(user?.ready_notify_mode?.[id]);
   const legacy = user?.notify_on_ready;
   return mode === 'default' && legacy && Object.hasOwn(legacy, id) && legacy[id] ? 'strong' : mode;
 }
@@ -3328,8 +3328,11 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
   }
 
   for (const task of tasks) {
-    task.readyNotify = userReadyNotify(user, task.id);
-    task.notifyOnReady = task.readyNotify === 'strong';
+    task.readyNotifyPref = userReadyNotifyPref(user, task.id);
+    const resolved = resolveTaskReadyNotify(task);
+    task.readyNotify = resolved.mode;
+    task.readyNotifyAuto = resolved.auto;
+    task.notifyOnReady = resolved.mode === 'strong';
   }
 
   const archivedSessions = Array.from(archivedByKey.values())
@@ -3591,6 +3594,7 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
       cur.at = nowSec;
       cur['重点at'] = nowSec;
       ov[key] = cur;
+      if (nextStar && u.ready_notify_mode?.[key] === 'normal') delete u.ready_notify_mode[key];
       return nextStar;
     });
     return { ok: true, star };
@@ -3601,9 +3605,13 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
       const pm = (u['Orca置顶'] = u['Orca置顶'] && typeof u['Orca置顶'] === 'object' ? u['Orca置顶'] : {});
       if (pm[key]) {
         delete pm[key];
+        if (u.ready_notify_mode?.[key] === 'normal' && focusOverride(u['覆盖']?.[key], nowSec) !== '是') {
+          delete u.ready_notify_mode[key];
+        }
         return false;
       }
       pm[key] = { at: nowSec };
+      if (u.ready_notify_mode?.[key] === 'normal') delete u.ready_notify_mode[key];
       return true;
     });
     return { ok: true, pinned };
@@ -3614,11 +3622,17 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
     const toggle = action === 'toggle_ready_notify';
     if (!toggle && !['default', 'strong', 'mute'].includes(data.mode)) return { ok: false };
     const readyNotify = withUserLock(paths, u => {
-      const mode = toggle ? (userReadyNotify(u, key) === 'strong' ? 'default' : 'strong') : data.mode;
+      const autoStrong = Boolean(data.autoStrong || u['Orca置顶']?.[key] || focusOverride(u['覆盖']?.[key], nowSec) === '是');
+      let mode = data.mode;
+      if (toggle) {
+        const current = resolveTaskReadyNotify({ pinned: autoStrong, readyNotifyPref: userReadyNotifyPref(u, key) });
+        mode = current.mode === 'strong' ? 'default' : 'strong';
+      }
+      const stored = mode === 'default' && autoStrong ? 'normal' : mode;
       const modes = u.ready_notify_mode;
-      if (mode !== 'default') {
+      if (stored !== 'default') {
         if (!modes || typeof modes !== 'object' || Array.isArray(modes)) u.ready_notify_mode = {};
-        u.ready_notify_mode[key] = mode;
+        u.ready_notify_mode[key] = stored;
       } else if (modes && typeof modes === 'object') {
         delete modes[key];
       }

@@ -8,8 +8,23 @@ export function normalizeTaskReadyNotify(raw) {
   return raw === 'strong' || raw === 'mute' ? raw : 'default';
 }
 
+export function normalizeStoredReadyNotify(raw) {
+  return raw === 'normal' ? raw : normalizeTaskReadyNotify(raw);
+}
+
 export function isPriorityReadyTask(task) {
-  return Boolean(task.pinned || task.star || task.wsTier === WS_CLIENT);
+  return Boolean(task?.pinned || task?.star || task?.wsTier === WS_CLIENT);
+}
+
+export function isAutoStrongReadyTask(task) {
+  return Boolean(task?.pinned || task?.star);
+}
+
+export function resolveTaskReadyNotify(task) {
+  const stored = normalizeStoredReadyNotify(task?.readyNotifyPref ?? task?.readyNotify);
+  if (stored === 'mute' || stored === 'strong') return { mode: stored, auto: false };
+  if (stored === 'default' && isAutoStrongReadyTask(task)) return { mode: 'strong', auto: true };
+  return { mode: 'default', auto: false };
 }
 
 function getTurnKey(task) {
@@ -68,7 +83,7 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
         const prev = previous?.get(id);
         const turnKey = getTurnKey(task);
         const eligible = task.seg === 'me' && !task.zap;
-        const preference = normalizeTaskReadyNotify(task.readyNotify);
+        const { mode: effective } = resolveTaskReadyNotify(task);
         current.set(id, { seg: task.seg, exact: Boolean(task.isExactTab) });
         const focused = snapshot.focusedSessionId === id
           || Boolean(task.sessionId && snapshot.focusedSessionId === task.sessionId);
@@ -76,7 +91,7 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
           || (task.isExactTab && !prev?.exact);
         const followup = pending.get(id);
         if (followup) {
-          if (!eligible || newlyViewed || preference !== 'strong' || turnKey !== followup.turnKey) {
+          if (!eligible || newlyViewed || effective !== 'strong' || turnKey !== followup.turnKey) {
             pending.delete(id);
           } else if (nowMs >= followup.dueAtMs) {
             pending.delete(id);
@@ -85,9 +100,9 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
           }
         }
 
-        if (!previous || !eligible || policy === 'off' || preference === 'mute') continue;
+        if (!previous || !eligible || policy === 'off' || effective === 'mute') continue;
         if (!['ai', 'wait', 'defer', 'closing'].includes(prev?.seg) && (prev || !task.awaited)) continue;
-        const strong = preference === 'strong';
+        const strong = effective === 'strong';
         if (!strong && policy === 'priority' && !isPriorityReadyTask(task)) continue;
         const kind = prev?.seg === 'ai' ? 'done' : 'wake';
         const last = notified.get(id);

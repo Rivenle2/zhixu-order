@@ -2773,7 +2773,16 @@ function renderReadyNotifyIcon(t){
   const strong = t.readyNotify === 'strong';
   if (!strong && t.readyNotify !== 'mute') return '';
   const paused = board.notifyConfig?.mode === 'off';
-  const label = strong && paused ? '强提醒：提醒已暂停，恢复后生效' : strong ? '强提醒：完成立即提醒，5 分钟未看补提醒一次' : '不提醒：仅归入待我处理，不弹桌面通知';
+  let label = '不提醒：仅归入待我处理，不弹桌面通知';
+  if (strong) {
+    let heading = '强提醒';
+    if (t.readyNotifyAuto) {
+      if (t.pinned && t.star) heading += '（置顶与重点自动开启）';
+      else if (t.pinned) heading += '（已置顶自动开启）';
+      else if (t.star) heading += '（重点会话自动开启）';
+    }
+    label = paused ? `${heading}：提醒已暂停，恢复后生效` : `${heading}：完成立即提醒，5 分钟未看补提醒一次`;
+  }
   return `<button type="button" class="ready-task-icon ${strong ? 'strong' : 'mute'}${paused ? ' resting' : ''}" data-pop-trigger="${esc(t.id)}:task-notify"
     title="${label}" aria-label="${label}" aria-haspopup="menu" aria-expanded="${openMenu?.kind === 'task-notify' && openMenu?.id === t.id}"
     onclick="event.stopPropagation();togglePopMenu(this.closest('[data-id]').dataset.id,'task-notify')">${strong ? I.bellRingSolid : I.bellOff}</button>`;
@@ -2781,10 +2790,11 @@ function renderReadyNotifyIcon(t){
 
 function renderReadySegments(t){
   const selected = t.readyNotify || 'default';
+  const defaultTitle = t.pinned || t.star ? '关闭自动强提醒，改按整体提醒' : `跟随整体：${globalNotifyOption()[1]}`;
   const options = [['default', '默认', ''], ['strong', '强提醒', I.bellRingSolid], ['mute', '不提醒', I.bellOff]];
   return `<div class="ready-segments" role="group" aria-label="会话提醒">${options.map(([mode, label, icon]) =>
     `<button type="button" class="pop-item ready-choice" role="menuitemradio" data-ready-mode="${mode}" aria-checked="${mode === selected}"
-      ${mode === 'default' ? `title="跟随整体：${globalNotifyOption()[1]}"` : ''}
+      ${mode === 'default' ? `title="${defaultTitle}"` : ''}
       data-ready-id="${esc(t.id)}" onclick="doSetTaskNotify(this.dataset.readyId,'${mode}')">${icon}${label}</button>`).join('')}</div>`;
 }
 
