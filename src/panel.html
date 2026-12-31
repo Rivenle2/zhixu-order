@@ -372,11 +372,15 @@ html.dark .zm-btn.done-pri,html[data-theme="dark"] .zm-btn.done-pri{background:#
 .just-moved{animation:landPulse 1.6s ease-out}
 .fold-pulse{animation:landPulse 1.6s ease-out}
 
-.ctx-chip{display:inline-flex;align-items:center;gap:2.5px;font-family:var(--mono);font-size:11px;color:var(--faint);white-space:nowrap;flex:none}
+.ctx-chip{
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;flex:none;white-space:nowrap;
+  font-family:var(--mono);font-size:11px;font-weight:400;font-variant-numeric:tabular-nums;color:var(--faint);
+  --ctx-optical-y:1.5px;
+}
 .ctx-chip.warn{color:var(--warn);font-weight:600}
 .ctx-chip.bad{color:var(--bad);font-weight:600}
 button.ctx-chip-btn{
-  border:0;background:transparent;padding:2px 5px;margin:-2px -3px;border-radius:7px;cursor:pointer;
+  height:22px;padding:0 3px;margin:0 -2px;border:0;border-radius:7px;background:transparent;cursor:pointer;
   transition:background var(--press),color var(--press);
 }
 button.ctx-chip-btn:hover{background:var(--fill);color:var(--ink)}
@@ -385,8 +389,12 @@ button.ctx-chip-btn.bad:hover{background:var(--bad-soft);color:var(--bad)}
 button.ctx-chip-btn[aria-expanded="true"]{background:var(--accent-soft);color:var(--accent-text)}
 button.ctx-chip-btn.warn[aria-expanded="true"]{background:var(--warn-soft);color:var(--warn)}
 button.ctx-chip-btn.bad[aria-expanded="true"]{background:var(--bad-soft);color:var(--bad)}
+.ctx-chip > .ctx-val{display:block;position:relative;top:var(--ctx-optical-y)}
+.ctx-chip > .agent-ico,.ctx-chip > .ico.xxs{display:block;width:12px;height:12px;flex:none}
+.drawer-info .ctx-chip{--ctx-optical-y:.5px}
+.drawer-info button.ctx-chip-btn{margin-block:-2.5px}
 svg.agent-ico{border-radius:2px}
-.agent-ico-img{width:11.5px;height:11.5px;object-fit:contain;border-radius:2px;filter:grayscale(1);opacity:.78;flex:none}
+.agent-ico-img{object-fit:contain;border-radius:2px;filter:grayscale(1);opacity:.78;flex:none}
 
 .task-exp-btn{
   width:22px;height:22px;flex:none;padding:0;border:0;border-radius:7px;background:transparent;
@@ -2679,7 +2687,9 @@ function renderCtxChipBtn(t, place){
   const cls = ctxTone(t);
   const key = `${t.id}:ctxpop:${place}`;
   const isOpen = openMenu && openMenu.kind === 'ctxpop' && openMenu.triggerKey === key;
-  const label = place === 'drawer' ? `<span><b>${t.ctxK}k</b>/${fmtMaxK(t.ctxMax)}${t.compacted ? ' · 已压缩' : ''}</span>` : `${t.ctxK}k`;
+  const label = place === 'drawer'
+    ? `<span class="ctx-val"><b>${t.ctxK}k</b>/${fmtMaxK(t.ctxMax)}${t.compacted ? ' · 已压缩' : ''}</span>`
+    : `<span class="ctx-val">${t.ctxK}k</span>`;
   const selectedName = t.selectedEngine || t.engine;
   const action = '查看上下文用量与压缩选项';
   const hint = ctxAgentDiffers(t)
