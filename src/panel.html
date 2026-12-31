@@ -2742,7 +2742,7 @@ function renderOpenButton(t){
 // 档位、菜单文案、偏离默认时的按钮短字、悬停说明
 const READY_GLOBAL_OPTIONS = [
   ['all', '全部提醒', '', '有会话需要你处理就提醒，设了「不提醒」的除外'],
-  ['priority', '仅重点', '仅重点', '只提醒置顶、今日重点、优先工作区，以及设了「强提醒」的会话'],
+  ['priority', '仅重点', '仅重点', '只提醒置顶、今日重点和设了「强提醒」的会话（设为「不提醒」除外）'],
   ['off', '暂停提醒', '已暂停', '所有会话都不提醒，每条会话原来的设置会保留'],
 ];
 
@@ -2790,7 +2790,7 @@ function renderReadyNotifyIcon(t){
 
 function renderReadySegments(t){
   const selected = t.readyNotify || 'default';
-  const defaultTitle = t.pinned || t.star ? '关闭自动强提醒，改按整体提醒' : `跟随整体：${globalNotifyOption()[1]}`;
+  const defaultTitle = t.pinned || t.star ? '关闭自动强提醒，改按整体档位提醒（不补提醒、不播放提示音）' : `跟随整体：${globalNotifyOption()[1]}`;
   const options = [['default', '默认', ''], ['strong', '强提醒', I.bellRingSolid], ['mute', '不提醒', I.bellOff]];
   return `<div class="ready-segments" role="group" aria-label="会话提醒">${options.map(([mode, label, icon]) =>
     `<button type="button" class="pop-item ready-choice" role="menuitemradio" data-ready-mode="${mode}" aria-checked="${mode === selected}"

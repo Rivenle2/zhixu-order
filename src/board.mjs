@@ -813,7 +813,7 @@ function resolveTaskDue(
       }
     }
     const parsedTurnAt = Number(parsedDueAt) || 0;
-    if (parsedDueText) {
+    if (parsedDueText && (!cancelAt || parsedTurnAt > cancelAt)) {
       const parsedTs = parseDueTs(parsedDueText, nowSec);
       if (typeof parsedTs === 'number' && Number.isFinite(parsedTs)) {
         candidates.push({ ts: parsedTs, text: parsedDueText, at: parsedTurnAt, source: 'parsed' });
@@ -1552,7 +1552,7 @@ function linkHtmlSession(tasks, archivedByKey, browserUrl, lookup) {
   };
 }
 
-function userReadyNotifyPref(user, id) {
+export function userReadyNotifyPref(user, id) {
   const mode = normalizeStoredReadyNotify(user?.ready_notify_mode?.[id]);
   const legacy = user?.notify_on_ready;
   return mode === 'default' && legacy && Object.hasOwn(legacy, id) && legacy[id] ? 'strong' : mode;
@@ -2000,7 +2000,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       replyDueMap,
       nextBoundaries,
       nowSec,
-      lastTurnAtSec || lastTurnSettledAtSec || lastActivityAtSec || 0,
+      lastTurnAtSec,
     );
 
     const ov = overrideMap[key] && typeof overrideMap[key] === 'object' ? overrideMap[key] : {};
@@ -2315,7 +2315,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       replyDueMap,
       nextBoundaries,
       nowSec,
-      lastTurnAtSec || lastTurnSettledAtSec || lastActivityAtSec || 0,
+      lastTurnAtSec,
     );
 
     const ov = overrideMap[key] && typeof overrideMap[key] === 'object' ? overrideMap[key] : {};
@@ -2459,7 +2459,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       replyDueMap,
       nextBoundaries,
       nowSec,
-      lastTurnAtSec || lastTurnSettledAtSec || lastActivityAtSec || 0,
+      lastTurnAtSec,
     );
 
     const pinRec = pinnedMap[key];
@@ -2632,7 +2632,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       replyDueMap,
       nextBoundaries,
       nowSec,
-      lastTurnAtSec || lastTurnSettledAtSec || lastActivityAtSec || 0,
+      lastTurnAtSec,
     );
 
     const pinRec = pinnedMap[sk];
@@ -2869,7 +2869,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       replyDueMap,
       nextBoundaries,
       nowSec,
-      lastTurnAtSec || Number(closed?.lastTurnSettledAtSec) || lastActivityAtSec || 0,
+      lastTurnAtSec,
     );
 
     const pinned = Boolean(pinRec);
@@ -3069,7 +3069,6 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       && pullBackAt <= closedTurnAtSec
     );
     if (isSettledAfterDue) continue;
-    const parsedTurnAt = lastTurnAtSec || lastActivityAtSec || latestDueAt;
     const { dueTs, dueLabel, dueUrgent } = resolveTaskDue(
       key,
       nativeId,
@@ -3080,7 +3079,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       replyDueMap,
       nextBoundaries,
       nowSec,
-      parsedTurnAt,
+      lastTurnAtSec,
     );
     if (!dueTs) continue;
     const pinRec = pinnedMap[key];
@@ -3605,8 +3604,15 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
       const pm = (u['Orca置顶'] = u['Orca置顶'] && typeof u['Orca置顶'] === 'object' ? u['Orca置顶'] : {});
       if (pm[key]) {
         delete pm[key];
-        if (u.ready_notify_mode?.[key] === 'normal' && focusOverride(u['覆盖']?.[key], nowSec) !== '是') {
-          delete u.ready_notify_mode[key];
+        if (u.ready_notify_mode?.[key] === 'normal') {
+          const due = u['截止']?.[key];
+          const [, dueUrgent] = fmtDue(due?.ts, String(due?.text || ''), nowSec);
+          const hasActiveDue = (Number(due?.at) || 0) > (Number(u['截止撤销']?.[key]?.at) || 0);
+          const ov = u['覆盖']?.[key] || {};
+          const focus = focusOverride(ov, nowSec);
+          const stillStarred = focus ? focus === '是'
+            : Boolean(data.stillStarred || (hasActiveDue && dueUrgent && ov['损失'] !== '一般'));
+          if (!stillStarred) delete u.ready_notify_mode[key];
         }
         return false;
       }
@@ -3724,17 +3730,21 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
 
   if (action === 'set_due') {
     const dueText = String(data.dueText || '').trim();
-    withUserLock(paths, (u) => {
+    return withUserLock(paths, (u) => {
       const dm = (u['截止'] = u['截止'] && typeof u['截止'] === 'object' ? u['截止'] : {});
       const dc = (u['截止撤销'] = u['截止撤销'] && typeof u['截止撤销'] === 'object' ? u['截止撤销'] : {});
-      if (!dueText || dueText === '取消截止') {
+      const cancelled = !dueText || dueText === '取消截止';
+      const ts = cancelled ? null : parseDueTs(dueText, nowSec);
+      if (cancelled) {
         delete dm[key];
         dc[key] = { at: nowSec };
       } else {
-        dm[key] = { at: nowSec, ts: parseDueTs(dueText, nowSec), text: dueText };
+        dm[key] = { at: nowSec, ts, text: dueText };
       }
+      const [, dueUrgent] = fmtDue(ts, cancelled ? '' : dueText, nowSec);
+      const star = resolveTaskStar(u, key, u['覆盖']?.[key] || {}, data.title, data.updatedAt, dueUrgent, nowSec);
+      return { ok: true, due: dueText, dueUrgent, star };
     });
-    return { ok: true, due: dueText };
   }
 
   if (action === 'settle_archive') {

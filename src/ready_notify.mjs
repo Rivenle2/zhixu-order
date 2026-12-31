@@ -1,5 +1,3 @@
-import { WS_CLIENT } from './order_policy.mjs';
-
 export function normalizeReadyNotifyMode(raw) {
   return ['all', 'priority', 'off'].includes(raw) ? raw : 'all';
 }
@@ -13,7 +11,7 @@ export function normalizeStoredReadyNotify(raw) {
 }
 
 export function isPriorityReadyTask(task) {
-  return Boolean(task?.pinned || task?.star || task?.wsTier === WS_CLIENT);
+  return isAutoStrongReadyTask(task);
 }
 
 export function isAutoStrongReadyTask(task) {
@@ -61,6 +59,16 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
   let focusedSessionId;
   const notified = new Map();
   const pending = new Map();
+  const reservations = new WeakMap();
+
+  function dropFollowup(notice) {
+    const reservation = reservations.get(notice);
+    if (!reservation?.followup) return;
+    const { turn, followup } = reservation;
+    reservation.followup = undefined;
+    turn.strongScheduled = false;
+    if (pending.get(notice.taskId) === followup) pending.delete(notice.taskId);
+  }
 
   return {
     collect(snapshot, { mode, nowMs = Date.now() } = {}) {
@@ -106,20 +114,24 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
         if (!strong && policy === 'priority' && !isPriorityReadyTask(task)) continue;
         const kind = prev?.seg === 'ai' ? 'done' : 'wake';
         const last = notified.get(id);
-        const turn = last?.turnKey === turnKey ? last : { turnKey, kinds: new Set(), strongScheduled: false };
+        const turn = last?.turnKey === turnKey ? last : { turnKey, kinds: new Map(), strongScheduled: false };
         if (turn.kinds.has(kind)) continue;
-        turn.kinds.add(kind);
         notified.set(id, turn);
         const title = noticeTitle(task, workspacesByTitle.get(sessionTitle(task)));
         const next = displayText(task.next);
         const summary = next && [...next].length <= 36 && !/^(?:无|暂无|无下一步)[。！!.]?$/.test(next)
           ? next : '等你看结果';
+        let scheduled;
         if (strong && !turn.strongScheduled && !focused && !task.isExactTab) {
           turn.strongScheduled = true;
-          pending.set(id, { taskId: id, turnKey, title, dueAtMs: nowMs + followupMs });
+          scheduled = { taskId: id, turnKey, title, dueAtMs: nowMs + followupMs };
+          pending.set(id, scheduled);
         }
-        notices.push({ taskId: id, level: strong ? 'strong' : 'normal',
-          title: strong ? '重点 · 待你处理' : '待你处理', body: `「${title}」已交回，${summary}` });
+        const notice = { taskId: id, level: strong ? 'strong' : 'normal',
+          title: strong ? '重点 · 待你处理' : '待你处理', body: `「${title}」已交回，${summary}` };
+        turn.kinds.set(kind, notice);
+        reservations.set(notice, { turn, kind, followup: scheduled });
+        notices.push(notice);
       }
 
       for (const [id, turn] of notified) {
@@ -136,6 +148,18 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
       return notices;
     },
 
+    dropFollowup,
+    rollback(notice) {
+      const reservation = reservations.get(notice);
+      if (!reservation) return;
+      dropFollowup(notice);
+      reservations.delete(notice);
+      const { turn, kind } = reservation;
+      const { taskId } = notice;
+      if (notified.get(taskId) !== turn || turn.kinds.get(kind) !== notice) return;
+      turn.kinds.delete(kind);
+      if (!turn.kinds.size) notified.delete(taskId);
+    },
     confirmDelivery(taskId, nowMs = Date.now()) {
       const record = pending.get(taskId);
       if (record) record.dueAtMs = nowMs + followupMs;

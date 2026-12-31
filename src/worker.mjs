@@ -33,10 +33,11 @@ import {
   orchestrationWorkerFilter,
   recordDecisionTrail,
   waitSessionAliases,
+  userReadyNotifyPref,
   withUserLock,
 } from './board.mjs';
 import { createOrcaDbPaths, extractSessionHintsFromHtmlUrl, extractSessionIdFromTabId, OrcaNativeStore, partitionStructuredChatsByOpenTabs } from './orca_store.mjs';
-import { createReadyNotifyTracker, isAutoStrongReadyTask, normalizeReadyNotifyMode } from './ready_notify.mjs';
+import { createReadyNotifyTracker, isAutoStrongReadyTask, isPriorityReadyTask, normalizeReadyNotifyMode, resolveTaskReadyNotify } from './ready_notify.mjs';
 import { LIVE_PHASE } from './state_machine.mjs';
 import { createHtmlTabAutoCloser } from './html_tab_cleanup.mjs';
 import { defaultFocusSocketPath, startFocusBridge } from './focus_bridge.mjs';
@@ -192,9 +193,10 @@ async function readReadyNotifyConfig(orca) {
   try {
     const settings = orca.settings;
     const values = typeof settings?.getAll === 'function' ? await settings.getAll() : await settings?.get?.();
-    return { mode: normalizeReadyNotifyMode(values?.readyNotifyMode), strongSound: values?.readyNotifyStrongSound !== false };
+    if (!values || typeof values !== 'object') return { ok: false };
+    return { ok: true, config: { mode: normalizeReadyNotifyMode(values.readyNotifyMode), strongSound: values.readyNotifyStrongSound !== false } };
   } catch {
-    return { mode: 'all', strongSound: true };
+    return { ok: false };
   }
 }
 
@@ -1581,7 +1583,62 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   let postClearProtectedMe = null;
   let integrationSettings = await readIntegrationSettings(orca);
   let integrationGen = 0;
-  let notifyConfig = await readReadyNotifyConfig(orca);
+  const initialNotify = await readReadyNotifyConfig(orca);
+  let notifyConfig = initialNotify.config ?? { mode: 'off', strongSound: true };
+  let notifyModeKnown = initialNotify.ok;
+  let notifySoundKnown = initialNotify.ok;
+  let notifyReloadQueued = false;
+  let notifyConfigVersion = 0;
+  let notifyWritesPending = 0;
+  let notifySettingWrites = Promise.resolve();
+  const readyTaskEdits = new Map();
+
+  function latestReadyTask(id) {
+    const row = lastSnapshot?.tasks?.find(task => task.id === id);
+    const edit = readyTaskEdits.get(id);
+    return row && edit ? { ...row, ...edit } : row;
+  }
+
+  async function reloadNotifyConfig() {
+    if (notifyWritesPending) {
+      notifyReloadQueued = true;
+      return;
+    }
+    const version = ++notifyConfigVersion;
+    const result = await readReadyNotifyConfig(orca);
+    if (!result.ok || version !== notifyConfigVersion || disposed) return;
+    notifyConfig = result.config;
+    notifyModeKnown = true;
+    notifySoundKnown = true;
+    if (notifyConfig.mode === 'off') clearReadyFollowups();
+  }
+
+  function saveNotifySetting(key, value, patch) {
+    notifyConfigVersion += 1;
+    notifyWritesPending += 1;
+    const write = notifySettingWrites.then(async () => {
+      try {
+        await orca.settings.set(key, value);
+        notifyConfig = { ...notifyConfig, ...patch };
+        if (Object.hasOwn(patch, 'mode')) notifyModeKnown = true;
+        if (Object.hasOwn(patch, 'strongSound')) notifySoundKnown = true;
+        if (notifyConfig.mode === 'off') clearReadyFollowups();
+      } catch (err) {
+        notifyReloadQueued = true;
+        throw err;
+      } finally {
+        notifyConfigVersion += 1;
+        notifyWritesPending -= 1;
+        // Settings callbacks can be awaited by settings.set, so refresh here only after the write drains.
+        if (!notifyWritesPending && notifyReloadQueued) {
+          notifyReloadQueued = false;
+          await reloadNotifyConfig();
+        }
+      }
+    });
+    notifySettingWrites = write.catch(() => {});
+    return write;
+  }
   const readyNotifyTracker = createReadyNotifyTracker();
   const recentNotifiedByTaskId = new Map();
   const readyFlashMs = 2000;
@@ -1625,8 +1682,11 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     if (lastSnapshot) lastSnapshot.recentNotified = recentNotified;
     if (lastDisplaySnapshot) {
       lastDisplaySnapshot = { ...lastDisplaySnapshot, recentNotified };
-      lastSignature = snapshotSignature(lastDisplaySnapshot);
-      orca.panels.post('board.updated', lastDisplaySnapshot);
+      try {
+        const signature = snapshotSignature(lastDisplaySnapshot);
+        orca.panels.post('board.updated', lastDisplaySnapshot);
+        lastSignature = signature;
+      } catch {}
     }
     if (recentNotifiedByTaskId.size) {
       const first = Math.min(...recentNotifiedByTaskId.values());
@@ -2003,6 +2063,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   }
 
   async function collectSnapshot(reason = 'event', forcePost = false) {
+    if ((!notifyModeKnown || !notifySoundKnown) && reason !== 'init') await reloadNotifyConfig();
     const gen = integrationGen;
     const flowAtRead = reviewFlow;
     const focusSeqAtRead = focusRequestSeq;
@@ -2303,6 +2364,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       snap.notifyConfig = notifyConfig;
       snap.recentNotified = readyFlashSnapshot();
       lastSnapshot = snap;
+      readyTaskEdits.clear();
       let reviewPlan;
       let settlementPreview;
       if (chatRes.ok && profileRes.ok) {
@@ -2449,31 +2511,45 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   async function syncStatusBarAndNotify(snap, gen = integrationGen) {
     if (!integrationIsCurrent(gen)) return;
-    if (snap === lastSnapshot && !snap.sourceHealth?.degraded) {
+    if (notifyModeKnown && snap === lastSnapshot && !snap.sourceHealth?.degraded) {
       const notices = readyNotifyTracker.collect(snap, { mode: notifyConfig.mode });
-      for (const { taskId, level, title, body } of notices) {
-        if (!integrationIsCurrent(gen) || notifyConfig.mode === 'off') break;
-        try {
-          const result = await orca.host.call('notifications.show', { title, body });
-          if (!integrationIsCurrent(gen)) break;
-          if (result?.delivered === false || result?.ok === false) {
-            cancelReadyFollowup(taskId);
+      const deliveredNotices = new Set();
+      try {
+        for (const notice of notices) {
+          const { taskId, level, body } = notice;
+          const task = latestReadyTask(taskId);
+          const effective = resolveTaskReadyNotify(task).mode;
+          const strong = level !== 'normal' && effective === 'strong';
+          if (!integrationIsCurrent(gen) || notifyConfig.mode === 'off' || !task || effective === 'mute'
+            || (!strong && level === 'strong_followup')
+            || (!strong && notifyConfig.mode === 'priority' && !isPriorityReadyTask(task))) {
             continue;
           }
-        } catch {
-          if (!integrationIsCurrent(gen)) break;
-          cancelReadyFollowup(taskId);
-          continue;
+          if (!strong) readyNotifyTracker.dropFollowup(notice);
+          const title = level === 'strong' && !strong ? '待你处理' : notice.title;
+          try {
+            const result = await orca.host.call('notifications.show', { title, body });
+            if (result?.delivered === false || result?.ok === false) continue;
+            deliveredNotices.add(notice);
+          } catch {
+            continue;
+          }
+          if (!integrationIsCurrent(gen) || notifyConfig.mode === 'off') continue;
+          if (strong && resolveTaskReadyNotify(latestReadyTask(taskId)).mode === 'strong') {
+            if (level === 'strong') readyNotifyTracker.confirmDelivery(taskId);
+            if (notifySoundKnown && notifyConfig.strongSound) playStrongSound();
+          } else {
+            readyNotifyTracker.dropFollowup(notice);
+          }
+          recentNotifiedByTaskId.set(taskId, Date.now());
+          broadcastReadyFlash(gen);
         }
-        if (notifyConfig.mode === 'off') break;
-        if (level === 'strong') readyNotifyTracker.confirmDelivery(taskId);
-        if (level !== 'normal' && notifyConfig.strongSound) {
-          playStrongSound();
+      } finally {
+        for (const notice of notices) {
+          if (!deliveredNotices.has(notice)) readyNotifyTracker.rollback(notice);
         }
-        recentNotifiedByTaskId.set(taskId, Date.now());
-        broadcastReadyFlash(gen);
+        scheduleReadyFollowup(gen);
       }
-      scheduleReadyFollowup(gen);
     }
     const updateIfCurrent = payload => integrationIsCurrent(gen) && updateStatusBarIfChanged(payload);
     const tasks = snap.tasks || [];
@@ -4164,17 +4240,14 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   handlePanel('zhixu.set_global_notify', async ({ mode } = {}) => {
     if (!['all', 'priority', 'off'].includes(mode)) return { ok: false };
-    await orca.settings.set('readyNotifyMode', mode);
-    notifyConfig = { ...notifyConfig, mode };
-    if (mode === 'off') clearReadyFollowups();
+    await saveNotifySetting('readyNotifyMode', mode, { mode });
     await refreshFreshSnapshot('set_global_notify');
     return { ok: true };
   });
 
   handlePanel('zhixu.set_strong_sound', async ({ enabled } = {}) => {
     const strongSound = Boolean(enabled);
-    await orca.settings.set('readyNotifyStrongSound', strongSound);
-    notifyConfig = { ...notifyConfig, strongSound };
+    await saveNotifySetting('readyNotifyStrongSound', strongSound, { strongSound });
     if (strongSound) playStrongSound(); // 勾上时试响一声
     await refreshFreshSnapshot('set_strong_sound');
     return { ok: true };
@@ -4186,14 +4259,24 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       const wm = input.id ? (input.watermark || findTaskWatermark(input.id)) : null;
       const changesReadyNotify = act === 'set_ready_notify' || act === 'toggle_ready_notify';
       const data = wm ? { ...input, watermark: wm } : { ...input };
-      if (changesReadyNotify) {
-        const currentTask = lastSnapshot?.tasks?.find(t => t.id === input.id);
-        data.autoStrong = isAutoStrongReadyTask(currentTask);
+      const changesFocus = act === 'toggle_pin' || act === 'toggle_star' || act === 'set_due';
+      const currentTask = (changesFocus || changesReadyNotify) && latestReadyTask(input.id);
+      if (changesReadyNotify) data.autoStrong = isAutoStrongReadyTask(currentTask);
+      if (act === 'toggle_pin') data.stillStarred = Boolean(currentTask?.star);
+      if (act === 'set_due' && currentTask) {
+        data.title = currentTask.title;
+        data.updatedAt = currentTask.updatedAt;
       }
       try {
         const r = mutateUserAction(paths, act, data);
+        if (r.ok && currentTask) {
+          const { pinned = currentTask.pinned, star = currentTask.star } = r;
+          const readyNotifyPref = userReadyNotifyPref(readJson(paths.userFile, {}), input.id);
+          const edit = { pinned, star, readyNotifyPref };
+          readyTaskEdits.set(input.id, edit);
+          if (resolveTaskReadyNotify(edit).mode !== 'strong') cancelReadyFollowup(input.id);
+        }
         if (r.ok && changesReadyNotify) {
-          if (!(r.readyNotify === 'strong' || r.notifyOnReady)) cancelReadyFollowup(input.id);
           await refreshFreshSnapshot(act);
         } else {
           await requestRefresh(act, true);
@@ -4561,6 +4644,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       notifiedMeetings.clear();
       lastMeetingsTriggerAt = 0;
       lastSnapshot = null;
+      readyTaskEdits.clear();
       lastDisplaySnapshot = null;
       hasHealthyOpenBaseline = false;
       historySearchPages.clear();
@@ -4577,8 +4661,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     orca.settings?.onDidChange?.(({ key } = {}) => {
       settingsWrite = settingsWrite.then(async () => {
         if (!key || key === 'readyNotifyMode' || key === 'readyNotifyStrongSound') {
-          notifyConfig = await readReadyNotifyConfig(orca);
-          if (notifyConfig.mode === 'off') clearReadyFollowups();
+          await reloadNotifyConfig();
         }
         if (!key || key === 'enableLocalFocusBridge' || key === 'enableLegacyLocalIntegration') {
           await applyIntegrationSettings();

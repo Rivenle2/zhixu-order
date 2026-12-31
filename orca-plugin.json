@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "zhixu-order",
   "name": "知序 · Zhixu Order",
-  "version": "1.4.50",
+  "version": "1.4.51",
   "icon": "assets/icon.png",
   "description": "AI 会话开多了，不用挨个翻。知序在 Orca 侧栏告诉你哪些等你处理、哪些还在跑、哪些在等别人，点一下就切过去。还能推迟会话、记灵感、搜历史聊天正文、查看上下文用量。会话记录只在本机读取，没有遥测。支持 macOS，界面为中文。 A session inbox for Orca: see which agent chats need you, which are still running and which are waiting on someone else. macOS only, Chinese UI.",
   "cover": {
@@ -193,7 +193,7 @@
         "enum": ["all", "priority", "off"],
         "enumLabels": ["全部提醒", "仅重点", "暂停提醒"],
         "title": "待我处理桌面提醒",
-        "description": "会话交回「待我处理」或被唤醒时发桌面通知，审批提问由 Orca 通知。置顶和今日重点会话自动开启强提醒，可单独改为「默认」或「不提醒」。「仅重点」提醒置顶、今日重点、优先工作区和强提醒会话。「暂停提醒」保留各会话的设置。"
+        "description": "会话交回「待我处理」或被唤醒时发桌面通知，审批提问由 Orca 通知。置顶和今日重点会话自动开启强提醒，可单独改为「默认」（仅关闭自动强提醒，按整体档位提醒）或「不提醒」。「仅重点」只提醒置顶、今日重点和单条设为「强提醒」的会话，不受工作区影响。「暂停提醒」保留各会话的设置。"
       },
       {
         "key": "readyNotifyStrongSound",
@@ -207,7 +207,7 @@
         "type": "string",
         "default": "",
         "title": "优先工作区目录名",
-        "description": "逗号分隔的工作区或项目目录名（工作时段优先排前），升级插件后永久保留",
+        "description": "逗号分隔的工作区或项目目录名（只影响排序，不影响桌面提醒），升级插件后永久保留",
         "placeholder": "例如：client-a, project-b"
       },
       {
