@@ -21,6 +21,7 @@ import {
   createPaths,
   findHtmlSessionByUuid,
   inferIdeaFolder,
+  snapToIdeaProjectFolder,
   isBlankUntitledSession,
   isSelfWriteEcho,
   isOpenWechatWait,
@@ -803,6 +804,7 @@ export async function executePromoteIdea({
   refreshFn = null,
   currentWorkspace = '',
   currentAgent = '',
+  ideaWorkspaces = null,
 }) {
   const nid = String(input?.id || '').trim();
   if (!nid) return { ok: false, message: '未找到该条灵感' };
@@ -817,7 +819,8 @@ export async function executePromoteIdea({
   const context = rawContext.trim();
   const prompt = context ? `${title}\n\n背景与要求：\n${context}` : title;
   const explicitFolder = String(input?.folder || '').trim() || String(target.folder || '').trim();
-  const inferred = inferIdeaFolder({ ...target, folder: explicitFolder }, paths);
+  const folders = ideaWorkspaces ?? input.ideaWorkspaces;
+  const inferred = inferIdeaFolder({ ...target, folder: explicitFolder }, paths, undefined, folders);
   const isDirectory = folder => {
     try { return Boolean(folder && fs.statSync(folder).isDirectory()); } catch { return false; }
   };
@@ -825,7 +828,7 @@ export async function executePromoteIdea({
     return { ok: false, error: '目标目录不存在，请先重新选择目录后再开会话' };
   }
   const targetFolder = explicitFolder ? inferred
-    : [inferred, currentWorkspace, paths.homeDir, os.homedir()].find(isDirectory);
+    : [inferred, snapToIdeaProjectFolder(currentWorkspace, folders, paths.devDir), paths.homeDir, os.homedir()].find(isDirectory);
   if (!targetFolder) return { ok: false, error: '未找到可用的工作区或用户目录' };
   const requestedAgent = typeof input.agent === 'string' ? input.agent.trim() : '';
   let agent = requestedAgent || String(currentAgent || '').trim();
@@ -2071,7 +2074,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     const needHydration = !liveRegistry.isHydrated() || hydrationFailedAt || reason === 'init'
       || reason === 'cmd.refresh' || manualHydrationRequested;
     manualHydrationRequested = false;
-    const [chatRes, closedRes, bgRes, profileRes, orchWorkersRes, wsRes, histRes, ctxRes, hostAgentsRes, hydratedWorktrees] = await Promise.all([
+    const [chatRes, closedRes, bgRes, profileRes, orchWorkersRes, wsRes, projRes, histRes, ctxRes, hostAgentsRes, hydratedWorktrees] = await Promise.all([
       store.readStructuredChats(),
       store.readRecentClosedChats(0, HISTORY_BROWSE_LIMIT),
       store.readBackgroundChats(ARCHIVE_WINDOW_SEC, 30),
@@ -2080,6 +2083,9 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       orca.host.has('workspace.list')
         ? orca.host.call('workspace.list', { includeStatus: true }).catch(() => ({ workspaces: [] }))
         : Promise.resolve({ workspaces: [] }),
+      orca.host.has('project.list')
+        ? orca.host.call('project.list').catch(() => ({ projects: [] }))
+        : Promise.resolve({ projects: [] }),
       orca.host.has('agent.listSessions')
         ? orca.host.call('agent.listSessions', { limit: 80 }).catch(() => ({ sessions: [] }))
         : Promise.resolve({ sessions: [] }),
@@ -2316,6 +2322,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
       liveStatusBySid: liveRegistry.getChatStatusMap(),
       htmlLinkedSession,
       workspaces,
+      projects: Array.isArray(projRes?.projects) ? projRes.projects : [],
       historySessions: histRes?.sessions || [],
       recentClosedChats,
       deferredClosedChats,
@@ -4189,7 +4196,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
 
   handlePanel('zhixu.add_idea', async (input = {}) => {
     try {
-      const r = mutateUserAction(paths, 'add_idea', input);
+      const r = mutateUserAction(paths, 'add_idea', { ...input, ideaWorkspaces: lastSnapshot?.ideaWorkspaces });
       if (r?.ok) await requestRefresh('add_idea', true);
       return r;
     } catch (err) {
@@ -4201,7 +4208,8 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
   for (const act of ['update_idea', 'complete_idea', 'restore_idea', 'ack_due_ideas']) {
     handlePanel(`zhixu.${act}`, async (input = {}) => {
       try {
-        const r = mutateUserAction(paths, act, input);
+        const data = act === 'update_idea' ? { ...input, ideaWorkspaces: lastSnapshot?.ideaWorkspaces } : input;
+        const r = mutateUserAction(paths, act, data);
         if (r?.ok) await requestRefresh(act, true);
         return r;
       } catch (err) {
@@ -4218,6 +4226,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
     const opened = tasks.filter(task => !task.tabClosed && !task.sessionId?.startsWith('term-'));
     return executePromoteIdea({
       paths, input,
+      ideaWorkspaces: lastSnapshot?.ideaWorkspaces,
       currentWorkspace: activeWs?.path || focused?.wsPath,
       currentAgent: focused?.launchAgent || opened.find(task => task.launchAgent)?.launchAgent,
       refreshFn: (reason, force) => requestRefresh(reason, force),

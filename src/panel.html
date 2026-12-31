@@ -2224,19 +2224,41 @@ function getIdeaWorkspacesList(){
   return list;
 }
 
+function matchIdeaWorkspacePath(rawPath, list){
+  const target = String(rawPath || '').replace(/\/+$/, '');
+  const projects = list.filter(w => w.path).sort((a, b) => b.path.length - a.path.length);
+  const root = list.find(w => w.name === 'dev');
+  const ancestor = candidate => projects.find(w => candidate === w.path || candidate.startsWith(w.path + '/'));
+  // Keep the same worktree formats as snapToIdeaProjectFolder in board.mjs.
+  const worktree = /\/(?:(?:\.claude|\.orca)\/worktrees|((?:\.worktrees|\.codex-worktrees|\.codex\/worktrees|\.gemini\/antigravity\/worktrees|orca\/workspaces|\.claude\/air-autoland))(?:\/([^/]+))?)(?=\/|$)/.exec(target);
+  if (!worktree) return ancestor(target);
+  const [, kind, repo] = worktree;
+  if (repo && kind === '.claude/air-autoland' && root?.path) {
+    const slug = repo.toLowerCase();
+    const hit = projects.find(w => {
+      if (!w.path.startsWith(root.path + '/')) return false;
+      const prefix = 'dev-' + w.path.slice(root.path.length + 1).replace(/[^a-z0-9._-]/gi, '-').toLowerCase();
+      return slug === prefix || slug.startsWith(prefix + '-');
+    });
+    if (hit) return hit;
+  } else if (repo && kind !== '.claude/air-autoland') {
+    const name = repo.toLowerCase();
+    const matches = projects.filter(w => w !== root
+      && (w.path.split('/').pop().toLowerCase() === name || w.name.toLowerCase() === name));
+    if (matches.length === 1) return matches[0];
+  }
+  return ancestor(target.slice(0, worktree.index));
+}
+
 function getQuickDefaultWs(){
   const list = getIdeaWorkspacesList();
   if (ideaQuickFolder) {
     const hit = list.find(w => w.path === ideaQuickFolder || w.name === ideaQuickFolder);
     if (hit) return hit;
-    return { name: ideaQuickFolder.split('/').filter(Boolean).pop() || ideaQuickFolder, path: ideaQuickFolder };
   }
   const cur = (board.tasks || []).find(t => t.id === activeTaskId);
-  if (cur?.wsPath) {
-    const hit = list.find(w => w.path === cur.wsPath);
-    return hit || { name: cur.ws || cur.wsPath.split('/').filter(Boolean).pop(), path: cur.wsPath };
-  }
-  return list[0];
+  return matchIdeaWorkspacePath(ideaQuickFolder || cur?.wsPath, list)
+    || list.find(w => w.name === 'dev') || list[0];
 }
 
 let ideaComposerTargetH = 36;

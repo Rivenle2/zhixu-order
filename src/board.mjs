@@ -1130,57 +1130,108 @@ function presetIdeaFolders(devDir, profile) {
   ];
 }
 
-export function buildIdeaWorkspaces(workspaces = [], paths, profile = loadWorkspaceProfile(paths)) {
+const IDEA_NESTED_WORKTREE = /\/(?:\.claude|\.orca)\/worktrees(?=\/|$)/;
+const IDEA_REPO_WORKTREE = /\/(?:\.worktrees|\.codex-worktrees|\.codex\/worktrees|\.gemini\/antigravity\/worktrees|orca\/workspaces)(?:\/([^/]+))?(?=\/|$)/;
+const IDEA_AUTOLAND = /\/\.claude\/air-autoland(?:\/([^/]+))?(?=\/|$)/;
+
+function isIdeaPathWithin(target, folder) {
+  return Boolean(folder && (target === folder || target.startsWith(folder === '/' ? folder : folder + '/')));
+}
+
+function isEphemeralIdeaPath(folderPath, devDir, homeDir) {
+  return folderPath === homeDir
+    || [IDEA_NESTED_WORKTREE, IDEA_REPO_WORKTREE, IDEA_AUTOLAND].some(pattern => pattern.test(folderPath))
+    || (!isIdeaPathWithin(folderPath, devDir) && /^\/(?:private\/)?tmp(?:\/|$)/.test(folderPath));
+}
+
+export function buildIdeaWorkspaces(workspaces = [], paths, profile = loadWorkspaceProfile(paths), projects = []) {
   const homeDir = paths?.homeDir || os.homedir();
   const devDir = paths?.devDir || path.join(homeDir, 'dev');
-  const presets = presetIdeaFolders(devDir, profile);
+  const hasProjects = Array.isArray(projects) && projects.length > 0;
+  const hiddenProjectPaths = new Set(hasProjects
+    ? projects.filter(proj => proj?.hidden === true).map(proj => normalizeWorkspacePath(proj.path))
+    : []);
   const out = [];
   const seenPaths = new Set();
   const seenNames = new Set();
 
-  for (const item of presets) {
-    const cleanPath = item.path;
-    if (seenPaths.has(cleanPath) || seenNames.has(item.name)) continue;
+  const add = (cleanPath, name) => {
+    if (!cleanPath || seenPaths.has(cleanPath) || isEphemeralIdeaPath(cleanPath, devDir, homeDir)) return;
+    if (seenNames.has(name)) name = shortWsName(cleanPath, devDir, name);
+    const shortName = name;
+    for (let i = 2; seenNames.has(name); i++) name = `${shortName} (${i})`;
     seenPaths.add(cleanPath);
-    seenNames.add(item.name);
-    out.push({ name: item.name, path: cleanPath });
+    seenNames.add(name);
+    out.push({ name, path: cleanPath });
+  };
+
+  for (const item of presetIdeaFolders(devDir, profile)) {
+    const cleanPath = normalizeWorkspacePath(item.path);
+    if (cleanPath !== devDir && hiddenProjectPaths.has(cleanPath)) continue;
+    add(cleanPath, item.name);
   }
 
-  if (Array.isArray(workspaces)) {
-    for (const ws of workspaces) {
-      if (!ws || typeof ws !== 'object') continue;
-      const p = normalizeWorkspacePath(ws.id, ws.path);
-      if (!p || p.includes('/.claude/worktrees/') || p.includes('/.codex-worktrees/')) continue;
-      const cleanPath = p.replace(/\/+$/, '');
-      if (seenPaths.has(cleanPath)) continue;
-      seenPaths.add(cleanPath);
-      let name = String(ws.name || path.basename(cleanPath) || 'dev').trim();
-      if (seenNames.has(name)) {
-        name = shortWsName(cleanPath, devDir, name);
-      }
-      seenNames.add(name);
-      out.push({ name, path: cleanPath });
-    }
+  const candidates = hasProjects ? projects : (Array.isArray(workspaces) ? workspaces : []);
+  for (const item of candidates) {
+    if (!item || item.hidden === true) continue;
+    if (hasProjects ? item.hostId && item.hostId !== 'local' : item.isMainWorktree === false) continue;
+    const cleanPath = hasProjects ? normalizeWorkspacePath(item.path) : normalizeWorkspacePath(item.id, item.path);
+    add(cleanPath, String(item.name || '').trim() || path.basename(cleanPath) || 'dev');
   }
   return out;
 }
 
-export function inferIdeaFolder(note, paths, profile = loadWorkspaceProfile(paths)) {
+export function snapToIdeaProjectFolder(rawPath, projectFolders = [], devDir = '') {
+  const raw = String(rawPath || '').trim();
+  const target = raw.replace(/\/+$/, '') || (raw.startsWith('/') ? '/' : '');
+  if (!target || !Array.isArray(projectFolders) || !projectFolders.length) return target;
+  const root = String(devDir || '').replace(/\/+$/, '');
+  const projects = projectFolders.map(item => ({
+    path: normalizeWorkspacePath(item?.path),
+    name: String(item?.name || '').toLowerCase(),
+  })).filter(item => item.path).sort((a, b) => b.path.length - a.path.length);
+  const ancestor = candidate => projects.find(item => isIdeaPathWithin(candidate, item.path))?.path;
+  const markers = [IDEA_NESTED_WORKTREE, IDEA_REPO_WORKTREE, IDEA_AUTOLAND];
+  const worktree = markers.map(pattern => pattern.exec(target)).filter(Boolean).sort((a, b) => a.index - b.index)[0];
+  if (!worktree) return ancestor(target) || target;
+
+  const [marker, repo] = worktree;
+  if (repo && IDEA_AUTOLAND.test(marker)) {
+    const slug = repo.toLowerCase();
+    const project = projects.find(item => {
+      if (item.path === root || !isIdeaPathWithin(item.path, root)) return false;
+      const prefix = 'dev-' + item.path.slice(root.length + 1).replace(/[^a-z0-9._-]/gi, '-').toLowerCase();
+      return slug === prefix || slug.startsWith(prefix + '-');
+    });
+    if (project) return project.path;
+  } else if (repo) {
+    const name = repo.toLowerCase();
+    const matches = projects.filter(item => item.path !== root
+      && (path.basename(item.path).toLowerCase() === name || item.name === name));
+    if (matches.length === 1) return matches[0].path;
+  }
+  return ancestor(target.slice(0, worktree.index))
+    || projects.find(item => item.path === root)?.path
+    || target;
+}
+
+export function inferIdeaFolder(note, paths, profile = loadWorkspaceProfile(paths), projectFolders = null) {
   const homeDir = paths?.homeDir || os.homedir();
   const devDir = paths?.devDir || path.join(homeDir, 'dev');
   const presets = presetIdeaFolders(devDir, profile);
+  const snap = candidate => snapToIdeaProjectFolder(candidate, projectFolders, devDir);
   const rawFolder = String(note?.folder || '').trim();
   if (rawFolder) {
-    const byShort = presets.find((p) => p.name.toLowerCase() === rawFolder.toLowerCase());
-    if (byShort) return byShort.path;
+    const byShort = [...(projectFolders || []), ...presets].find(p => p.name.toLowerCase() === rawFolder.toLowerCase());
+    if (byShort) return snap(byShort.path);
     if (rawFolder.startsWith('~/')) {
-      return path.resolve(homeDir, rawFolder.slice(2)).replace(/\/+$/, '');
+      return snap(path.resolve(homeDir, rawFolder.slice(2)));
     }
-    if (rawFolder === '~') return homeDir.replace(/\/+$/, '');
+    if (rawFolder === '~') return snap(homeDir);
     if (path.isAbsolute(rawFolder)) {
-      return path.resolve(rawFolder).replace(/\/+$/, '');
+      return snap(path.resolve(rawFolder));
     }
-    return path.resolve(devDir, rawFolder).replace(/\/+$/, '');
+    return snap(path.resolve(devDir, rawFolder));
   }
 
   const text = `${note?.title || note?.text || ''}\n${note?.context || ''}\n${note?.quote || ''}`;
@@ -1189,7 +1240,7 @@ export function inferIdeaFolder(note, paths, profile = loadWorkspaceProfile(path
     const pattern = compilePattern(rule?.pattern);
     if (!pattern?.test(text)) continue;
     const folder = configuredIdeaPath(rule, devDir);
-    if (folder) return folder;
+    if (folder) return snap(folder);
   }
   return devDir.replace(/\/+$/, '');
 }
@@ -3351,7 +3402,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     if (boundary > nowSec) nextBoundaries.push(boundary);
   }
 
-  const ideaWorkspaces = buildIdeaWorkspaces(workspaces, paths, profile);
+  const ideaWorkspaces = buildIdeaWorkspaces(workspaces, paths, profile, payload.projects);
   const knownLaunchedSessionSet = new Set();
   const addKnownSid = (val) => {
     const clean = String(val || '').trim().toLowerCase().replace(/^orca_session_id:/, '');
@@ -3397,7 +3448,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const text = String(n.title || n.text || '').trim();
     if (!id || !text) continue;
     const context = typeof n.context === 'string' ? n.context : String(n.quote || '');
-    const folder = inferIdeaFolder(n, paths, profile);
+    const folder = inferIdeaFolder(n, paths, profile, ideaWorkspaces);
     const wsName = ideaWsShortName(folder, paths.devDir, ideaWorkspaces);
     const category = inferIdeaCategory(n);
     const launchedSid = String(n.launchedSessionId || '').trim();
@@ -3821,7 +3872,7 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
       wakeTs = parsed.ts;
       wakeLabel = parsed.label;
     }
-    const folder = inferIdeaFolder({ title, context, folder: data.folder }, paths);
+    const folder = inferIdeaFolder({ title, context, folder: data.folder }, paths, undefined, data.ideaWorkspaces);
     const hasExplicitFolder = Boolean(String(data.folder || '').trim());
     const category = inferIdeaCategory({ title, context, category: data.category });
     const createdSec = Math.trunc(nowSec);
@@ -3888,7 +3939,7 @@ export function mutateUserAction(paths, action, data = {}, nowSec = Date.now() /
       }
       if (data.folder !== undefined) {
         if (String(data.folder || '').trim()) {
-          target.folder = inferIdeaFolder({ ...target, folder: data.folder }, paths);
+          target.folder = inferIdeaFolder({ ...target, folder: data.folder }, paths, undefined, data.ideaWorkspaces);
         } else {
           delete target.folder;
         }
