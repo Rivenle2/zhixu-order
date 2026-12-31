@@ -2409,6 +2409,7 @@ export default async function activate(orca, { liveRetryMs = 5000 } = {}) {
               engine: t.engine,
               nativeId: t.nativeId,
               seg: t.seg,
+              replyWithOpenWaits: Boolean(t.replyWithOpenWaits),
               isBlank: Boolean(t.isBlank),
               updatedAt: t.updatedAt,
               createdAtSec: t.createdAtSec || 0,

@@ -26,6 +26,8 @@ export function resolveTaskReadyNotify(task) {
 }
 
 function getTurnKey(task) {
+  // 同一封回信只提醒一次，后台自检产生的新回合不算新进展。
+  if (task.replyNoticeAt) return `reply:${task.replyNoticeAt}`;
   const { turnAt, submitAt, seq } = task.watermark || {};
   return turnAt ? `turn:${turnAt}` : submitAt ? `submit:${submitAt}`
     : seq ? `seq:${seq}` : `update:${task.updatedAt || 0}`;
@@ -112,7 +114,7 @@ export function createReadyNotifyTracker({ followupMs = 300_000 } = {}) {
         if (!['ai', 'wait', 'defer', 'closing'].includes(prev?.seg) && (prev || !task.awaited)) continue;
         const strong = effective === 'strong';
         if (!strong && policy === 'priority' && !isPriorityReadyTask(task)) continue;
-        const kind = prev?.seg === 'ai' ? 'done' : 'wake';
+        const kind = task.replyNoticeAt ? 'reply' : prev?.seg === 'ai' ? 'done' : 'wake';
         const last = notified.get(id);
         const turn = last?.turnKey === turnKey ? last : { turnKey, kinds: new Map(), strongScheduled: false };
         if (turn.kinds.has(kind)) continue;

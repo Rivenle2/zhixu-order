@@ -533,7 +533,8 @@ export function computeManualCloseSettlements(prevOpenBySid, currentLiveIds, use
     if (!prev || !prev.title || prev.title === '未命名会话' || ignoredTitles.has(prev.title) || prev.title === 'Home') continue;
     if (prev.isBlank) continue;
     if (prev.createdAtSec && (nowSec - prev.createdAtSec) < 20) continue;
-    if (prev.seg === 'wait' || prev.seg === 'defer') continue;
+    // 收到过回信但仍有等待没结：关标签只收起，不能连没答的一起结清。
+    if (prev.seg === 'wait' || prev.seg === 'defer' || prev.replyWithOpenWaits) continue;
     const doneRec = doneMap[key];
     if (doneRec && (Number(doneRec.at) || 0) >= (prev.updatedAt || 0) - 5) continue;
     out.push({
@@ -1476,6 +1477,25 @@ function draftSentThisTurn(sentWaits, unsent, turnConvAtSec) {
   return sentByUserSec > 0 && !unsent && turnConvAtSec <= sentByUserSec + 60;
 }
 
+/** 这封回信本人是否已经处理：看过处理结果、又发过话，或之后移组、完结。 */
+function isReplyHandled(replyAt, info, seenRec, userRecs = []) {
+  if ((Number(info?.lastDirectUserSubmitAtSec) || 0) > replyAt) return true;
+  if (seenRec && !seenRec.unseen && (Number(seenRec.turnAt) || 0) > replyAt) return true;
+  return userRecs.some((rec) => (Number(rec?.at) || 0) > replyAt);
+}
+
+/** 同事回信已由会话处理完、本人还没处理：即使还有别的事在等，也先交回本人。 */
+function hasUnreadColleagueReply(info, seenRec, userRecs = []) {
+  const replyAt = Number(info?.lastColleagueReplyAtSec) || 0;
+  return replyAt > 0 && (Number(info.lastTurnSettledAtSec) || 0) > replyAt
+    && !isReplyHandled(replyAt, info, seenRec, userRecs);
+}
+
+/** 已停下，或只挂着没到点的定时，都不算还在干活。 */
+function isSettledPhase(phase, holds) {
+  return phase === LIVE_PHASE.QUIET || (phase === LIVE_PHASE.HELD && !hasWorkingBackground(holds));
+}
+
 function engineLabels(agentKind) {
   const k = String(agentKind || 'antigravity').toLowerCase();
   if (k.includes('codex')) return ['Codex', 'Codex', 'codex'];
@@ -2139,6 +2159,9 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
         || (seenRec && !seenRec.unseen && isUserIntentValid(seenRec, facts, { kind: 'seen', nowSec }))
         || (ackAtSec > 0 && ackAtSec >= convAtSec - 2)
       );
+    const replyUnread = !seen && hasUnreadColleagueReply(ag, seenRec, [manWaitRec, deferRec, doneMap[key]]);
+    const newColleagueReply = replyUnread && decision.seg === 'wait' && isSettledPhase(decision.phase, decision.holds);
+    if (newColleagueReply) decision = { ...decision, seg: 'me', reason: '收到回信，待你过目', unverifiedWait: false };
     const isWorkerHeld = decision.seg === 'ai' && decision.phase === LIVE_PHASE.HELD && activeWorkerCount > 0;
     const runningStartSec = isWorkerHeld && activeWorkerStartedAtSec > 0
       ? activeWorkerStartedAtSec
@@ -2239,7 +2262,9 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       cacheExpiresAt,
       compacted,
       unverifiedReply,
-      hasNewReply: false,
+      hasNewReply: newColleagueReply,
+      replyNoticeAt: replyUnread ? Number(ag.lastColleagueReplyAtSec) : 0,
+      replyWithOpenWaits: sentWaits.length > 0 && Number(ag.lastColleagueReplyAtSec) > 0,
       ...waitWatchFields(waitPick, watchState, wechatHealth, waitUnbound),
       waitChannel,
       waitPerson,
@@ -2736,7 +2761,15 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     };
     const live = resolveLivePhase(facts);
     let phaseReason = isOnlyUnsent ? '话术未发，标签已收起' : '等待回信中，标签已收起';
-    if (sentList.some((wait) => wait.await_mine && normalizeTs(wait.sent_ts, 0) > 0)) {
+    let newColleagueReply = false;
+    // 收起标签不改变归属：和开着的标签用同一套裁决，不看等待是怎么登记的。
+    // 话发出之前的旧收尾话不算新结论；收起后读不到后台任务名单，「等任务跑完」仍按等待处理。
+    const sentByButton = sentList.some((wait) => wait.await_mine && normalizeTs(wait.sent_ts, 0) > 0);
+    const replyUnread = hasUnreadColleagueReply(closed, seenMap?.[sk], [manualWait[sk], deferMap[sk], doneRec]);
+    const latestWaitAt = Math.max(0, ...sentList.map((wait) => normalizeTs(wait.sent_ts || wait.created_at || wait.registered_at || wait.at, 0)));
+    if (sentByButton || (sentList.length > 0
+        && (live.phase !== LIVE_PHASE.QUIET || (lastTurnSettledAtSec > latestWaitAt && parsed.tailKind !== 'task')
+          || replyUnread))) {
       const rawPullBack = pullBackMap[sk];
       const pullBackRec = typeof rawPullBack === 'number' ? { at: rawPullBack } : rawPullBack;
       const talkAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec, lastTurnSettledAtSec) || lastActivityAtSec;
@@ -2752,7 +2785,14 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
         seg = 'me';
         phaseReason = '回信未核截止';
       }
+      if (seg === 'wait' && isSettledPhase(live.phase, live.holds)
+          && replyUnread) {
+        newColleagueReply = true;
+        seg = 'me';
+        phaseReason = '收到回信，待你过目';
+      }
       if (seg === 'me' || seg === 'ai') nextDisplay = parsed.next || nextDisplay;
+      if (seg === 'me' && !isOnlyUnsent) eta = parsed.eta || '';
     }
 
     const pullForDue = (seg === 'wait' || seg === 'defer') && shouldPullForDeadline24h(dueTs, waitSince, nowSec);
@@ -2815,7 +2855,9 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       unsentStale24h,
       aiElapsedMin: 0,
       activeWorkerCount: 0,
-      seen: true,
+      hasNewReply: newColleagueReply,
+      replyNoticeAt: replyUnread ? Number(closed.lastColleagueReplyAtSec) : 0,
+      seen: seg !== 'me' || isOnlyUnsent,
       autoDismissed: false,
       dismissedAt: 0,
       updatedAt: convAtSec,
@@ -2841,8 +2883,17 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       const at = Number(rec.at) || 0;
       if (!at) continue;
       if (!mergedWoken[key] || at >= (mergedWoken[key].at || 0)) {
-        mergedWoken[key] = { ...mergedWoken[key], ...rec, at, hasReplyReceipt: true };
+        mergedWoken[key] = { ...mergedWoken[key], ...rec, at, replyAt: at, hasReplyReceipt: true };
       }
+    }
+  }
+  // 只有手动移组、没有等待账的收起会话，转交回信后也要露面。
+  for (const chat of deferredClosedChats) {
+    const key = `orca_${chat?.sessionId}`;
+    const replyAt = Number(chat?.lastColleagueReplyAtSec) || 0;
+    if (existingTaskKeys.has(key) || (mergedWoken[key]?.at || 0) >= replyAt || !(manualWait[key] || deferMap[key])) continue;
+    if (hasUnreadColleagueReply(chat, seenMap?.[key], [manualWait[key], deferMap[key], doneMap[key]])) {
+      mergedWoken[key] = { at: replyAt, replyAt, channel: DEFAULT_COLLAB_CHANNEL, from: '', hasReplyReceipt: true };
     }
   }
   // 已追踪会话可能先收到原生事件，稍后才出现在后台表。
@@ -2904,6 +2955,16 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
     const convAtSec = Math.max(lastTurnAtSec, lastSubmitAtSec) || lastActivityAtSec || wAt;
     const parsed = parseLastMessage(closed?.lastAssistantMessage || '');
     const isReplyWoken = wrec.hasReplyReceipt !== false;
+    const stillWaiting = parsed.headFamily === 'ext' || ['waiting', 'task'].includes(parsed.tailKind);
+    // 提醒按同一封回信去重，优先用会话里记录的投递时间，不随首行写法和等待账变化。
+    const replyNoticeAt = hasUnreadColleagueReply(closed, seenMap?.[key], [manualWait[key], deferMap[key], doneRec])
+      ? Number(closed.lastColleagueReplyAtSec)
+      : (isReplyWoken && stillWaiting ? Number(wrec.replyAt) || 0 : 0);
+    // 完结后没有新回信、本人也没再说话，只是后台自检停下，不复活；明写要本人处理的除外。
+    const doneAt = Number(doneRec?.at) || 0;
+    if (!active && doneAt > 0 && parsed.headFamily !== 'me' && parsed.tailKind !== 'asked'
+      && Math.max(Number(wrec.replyAt) || 0, Number(closed?.lastColleagueReplyAtSec) || 0) <= doneAt
+      && (Number(closed?.lastDirectUserSubmitAtSec) || 0) <= doneAt) continue;
     const chLabel = isReplyWoken ? normalizeWaitChannel(wrec.channel, profile) : '';
     const fromLabel = String(wrec.from || '').trim();
     if (!isReplyWoken && !hasPendingCard && isOrcaBotSession(closed)) continue;
@@ -2955,6 +3016,10 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       // 仅当本条回信晚于当前等待/推迟登记时间时，才将其从 wait/defer 升级回 ai/me/closing
       const cur = tasks[existingIdx];
       const curHoldAt = Math.max(newerHoldAt, Number(cur.waitSince) || 0);
+      // 停下后仍在等人：看过的旧回信不再弹，单纯后台自检也不算回信。
+      if (!active && cur.seg === 'wait' && (isReplyWoken
+        ? isReplyHandled(Number(wrec.replyAt) || wAt, closed, seenMap?.[key], [mwRec, deferRec])
+        : stillWaiting)) continue;
       if (active || ((cur.seg === 'wait' || cur.seg === 'defer') && wAt > curHoldAt)) {
         tasks[existingIdx] = {
           ...cur,
@@ -2975,6 +3040,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
           runningStartSec: isRunning ? runningStartSec : 0,
           aiStartLabel: isRunning ? formatStaticStartClock(runningStartSec) : '',
           hasNewReply: isReplyWoken,
+      replyNoticeAt,
           waitUnbound: false,
           unverifiedReply: hasUnverified,
           seen: false,
@@ -3020,6 +3086,7 @@ export function buildSnapshot(paths, payload = {}, nowSec = Date.now() / 1000) {
       unverifiedWait: false,
       unverifiedReply: hasUnverified,
       hasNewReply: isReplyWoken,
+      replyNoticeAt,
       pinned,
       pinnedAt,
       star,

@@ -912,6 +912,7 @@ export class OrcaNativeStore {
           effectiveSequence: Number(row.effective_sequence) || 0,
           epoch,
           pendingCards: detail.pendingCards,
+          lastColleagueReplyAtSec: detail.lastColleagueReplyAtSec,
           totalTokens: detail.totalTokens,
           windowTokens: detail.windowTokens,
           updatedAt: Math.max(lastActivityAtSec, lastTurnAtSec, lastSubmitAtSec) * 1000,
@@ -947,10 +948,15 @@ export class OrcaNativeStore {
         lastAssistantMessage: '',
         totalTokens: 0,
         windowTokens: 0,
+        lastColleagueReplyAtSec: 0,
       };
     }
 
-    const [pendingRows, turnRows, ctxRows, proseRows] = await Promise.all([
+    // 桥接直送和 RL 转交都由程序投递，标题【…同事来信…】。本人输入或自检正文提到这几个字都不算回信。
+    const relayText = `ltrim(CASE WHEN json_valid(ji.payload_json) THEN COALESCE(json_extract(ji.payload_json, '$.body.text'),
+      json_extract(ji.payload_json, '$.body.blocks[0].text'), '') ELSE '' END)`;
+    const canReadRelay = schema.hasSubmissionPayloadJson && schema.hasSubmissionItem && schema.hasSubmissionEpoch;
+    const [pendingRows, turnRows, ctxRows, proseRows, relayRows] = await Promise.all([
       this.driver.all(
         this.paths.chatDb,
         `SELECT item_id, kind, sequence
@@ -988,6 +994,19 @@ export class OrcaNativeStore {
           LIMIT 1`,
         [sessionId, epoch],
       ),
+      canReadRelay ? this.driver.all(
+        this.paths.chatDb,
+        `SELECT a.submitted_at
+           FROM journal_submission_attempts a
+           JOIN journal_items ji ON ji.session_id = a.session_id AND ji.epoch = a.epoch AND ji.item_id = a.item_id
+          WHERE a.session_id = ? AND a.epoch = ? AND a.current = 1 AND ${schema.visibleItem}
+            AND json_extract(CASE WHEN json_valid(a.payload_json) THEN a.payload_json ELSE '{}' END, '$.origin') = 'host'
+            AND ji.payload_json LIKE '%同事来信%' AND ${relayText} LIKE '【%'
+            AND instr(${relayText}, '同事来信') BETWEEN 1 AND instr(${relayText}, '】')
+          ORDER BY a.submitted_at DESC
+          LIMIT 1`,
+        [sessionId, epoch],
+      ) : [],
     ]);
 
     const pendingCards = pendingRows.map(r => ({
@@ -1014,6 +1033,7 @@ export class OrcaNativeStore {
       lastAssistantMessage,
       totalTokens,
       windowTokens,
+      lastColleagueReplyAtSec: normalizeSec(relayRows[0]?.submitted_at),
     };
   }
 
